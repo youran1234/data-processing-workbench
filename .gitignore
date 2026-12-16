@@ -1,0 +1,64 @@
+# 运行数据（升级时必须保留，不要提交）
+/数据库/
+/数据/
+/事件日志/
+/输出/
+/升级缓存/
+/配置/
+/.keys/
+/*.db
+/*.db-shm
+/*.db-wal
+/ai_config.json
+/upgrade_config.json
+/安装信息.txt
+/启动错误.log
+/自检结果.txt
+
+# 打包与构建产物
+/build/
+/build_*/
+/dist*/
+/*.spec
+/_MEI*/
+/*.exe
+/*.zip
+/*.7z
+/_payload.zip
+/_tools/
+
+# 测试、临时文件与截图
+/test_*/
+/_test*/
+/tmp/
+/tmp_*/
+/_tmp*/
+/*.png
+/*.jpg
+/*.jpeg
+/*.gif
+/*.mp4
+/*.wav
+/*.csv
+/*.xlsx
+/*.xls
+/*.log
+/*.txt
+!/振弦工作台_使用说明.txt
+!/requirements.txt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# 编辑器/系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
