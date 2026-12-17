@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.33 · 2026-12-17"
+APP_VERSION = "v1.34 · 2026-12-17"
 
 import pandas as pd  # noqa: E402
 
@@ -47,6 +47,7 @@ import 振弦数据库 as db
 import ai_bridge  # noqa: E402
 import eventlog  # noqa: E402
 import 升级 as upg  # noqa: E402
+import 功能测试 as ft  # noqa: E402
 
 EVENT_LOG = eventlog.init(APP_DIR / "事件日志", app_name=APP_NAME, version=APP_VERSION)
 
@@ -284,6 +285,10 @@ class App(tk.Tk):
     def _settings_saved(self) -> None:
         try:
             self.tab_ai.reload_cfg()
+        except Exception:
+            pass
+        try:
+            self.tab_mon._refresh_quick_buttons()
         except Exception:
             pass
         self.say("设置已保存")
@@ -704,12 +709,14 @@ class MonitorTab(ttk.Frame):
                                       values=ep.sensor_choices(), width=12, state="readonly")
         self.cb_sensor.pack(side="left")
         self.cb_sensor.bind("<<ComboboxSelected>>", lambda _e: self._sensor_type_changed())
-        tk.Button(crow, text="唤醒", command=self.send_wake, width=7,
-                  bg="#0B5FA5", fg="white", relief="flat",
-                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(14, 4))
-        tk.Button(crow, text="采集数据", command=self.send_sample, width=9,
-                  bg="#166534", fg="white", relief="flat",
-                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        # 快捷按钮区（v1.34）：按 配置\主页快捷按钮.json 渲染，可再 ⚙ 设置里增删
+        self._quick_btns_frame = tk.Frame(crow, bg=CARD)
+        self._quick_btns_frame.pack(side="left", padx=(14, 0))
+        self._quick_btns: list[tk.Button] = []
+        self._refresh_quick_buttons()
+        tk.Button(crow, text="功能测试…", command=self.open_func_test, width=9,
+                  bg="#0E7490", fg="white", relief="flat",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(8, 4))
         tk.Button(crow, text="定时采集…", command=self.open_timer, width=10,
                   bg="#7C3AED", fg="white", relief="flat",
                   font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 6))
@@ -1136,6 +1143,62 @@ class MonitorTab(ttk.Frame):
     def _sensor_type_changed(self) -> None:
         self._fill_module()
         self._home_refresh_cmd()
+
+    # ---------- 主页快捷按钮（v1.34：配置\主页快捷按钮.json 驱动）
+    def _refresh_quick_buttons(self) -> None:
+        """按 配置\\主页快捷按钮.json 重建主页快捷按钮（⚙ 设置里改了就会重画）。"""
+        if not hasattr(self, "_quick_btns_frame"):
+            return
+        for b in self._quick_btns:
+            b.destroy()
+        self._quick_btns = []
+        items = dk.load_home_buttons(APP_DIR / "配置" / "主页快捷按钮.json")
+        for spec in items:
+            txt = spec.get("label") or spec.get("code", "")
+            if len(txt) > 6:
+                txt = txt[:5] + "…"
+            btn = tk.Button(self._quick_btns_frame, text=txt, width=7,
+                            command=lambda s=dict(spec): self._run_home_button(s),
+                            bg="#0B5FA5", fg="white", relief="flat",
+                            font=("Microsoft YaHei UI", 9, "bold"))
+            btn.pack(side="left", padx=(0, 6))
+            self._quick_btns.append(btn)
+
+    def _run_home_button(self, spec: dict) -> None:
+        """按配置条目组帧并发送：params 留空 = 用协议默认参数。"""
+        bc = self.var_broadcast.get()
+        try:
+            code = int(spec.get("code", ""), 16)
+            params = dk.parse_hex((spec.get("params") or "").strip()) or None
+            frame = ep.build_command(self.module_bytes(), self.board_bytes(), code,
+                                     params, sensor_type=self._chosen_sensor_type(),
+                                     broadcast=bc)
+        except (ValueError, KeyError) as exc:
+            messagebox.showwarning("设备编码/通讯号有误", str(exc))
+            return
+        name = spec.get("label") or f"0x{code:02X}"
+        self.var_send.set(" ".join(f"{b:02X}" for b in frame))
+        self.log("info", f"{name}帧（{'广播' if bc else '设备 ' + (self.var_name.get() or '?')}，"
+                         f"{len(frame)} 字节）：{self.var_send.get()}")
+        self.send_now(frame)
+
+    def open_func_test(self) -> None:
+        """主页「功能测试…」：按当前设备一键跑一组安全指令，报告归档到 输出\\。"""
+        if not (self.worker and self.worker.is_alive()):
+            messagebox.showwarning("还没打开串口",
+                                   "先点右上角「开始采集」打开串口，再跑功能测试。")
+            return
+        if not self.rec:
+            messagebox.showwarning("还没有接收设备",
+                                   "先开始采集、收到过一帧数据，再跑功能测试。")
+            return
+        try:
+            board = self.board_bytes()
+            mod = self.module_bytes()
+        except ValueError as exc:
+            messagebox.showwarning("设备编码/通讯号有误", str(exc))
+            return
+        TestDialog(self, self, board, mod)
 
     def _home_sensor_code(self) -> int | None:
         """主页当前生效的传感器类型：手动选的优先，其次完整板号首字节。"""
@@ -3247,6 +3310,10 @@ class TimerDialog(tk.Toplevel):
         else:
             self.var_freq = tk.StringVar(value="1000" if self.sensor == 0x02 else "")
 
+        # v1.34：打开时自动套用上次保存的定时设置（传感器+板号都匹配才生效）
+        self._timer_cfg = dk.load_timer_cfg(APP_DIR / "配置" / "定时采集.json")
+        self._apply_timer_cfg()
+
         wrap = tk.Frame(self, bg=BG, padx=18, pady=14)
         wrap.pack(fill="both", expand=True)
         tk.Label(wrap, text="定时采集", bg=BG, fg=INK,
@@ -3452,6 +3519,7 @@ class TimerDialog(tk.Toplevel):
                 self.var_status.set(f"已发送：对时 {now:%H:%M:%S}，"
                                     f"定时开始 {start:%Y-%m-%d %H:%M:%S}，"
                                     f"模式 0x{mode:02X}")
+                self._save_timer_cfg(params, mode)
                 try:
                     self.monitor.app.log_event(
                         "INFO", "serial", "timer.set",
@@ -3464,6 +3532,304 @@ class TimerDialog(tk.Toplevel):
                 self.var_status.set("定时帧发送失败")
         self.monitor.after(350, send_timer)
 
+    # -------------------------------------------------- v1.34 定时设置持久化
+    def _apply_timer_cfg(self) -> None:
+        cfg = self._timer_cfg
+        # 传感器 + 板号都匹配才套用（板号比较用 hex 串，避免 fromhex 抛错）
+        saved_board = str(cfg.get("board") or "").upper().replace(" ", "")
+        cur_board = self.board.hex().upper() if self.board else ""
+        board_ok = bool(saved_board and saved_board == cur_board)
+        sensor_ok = bool(self.sensor and str(cfg.get("sensor") or "").upper()
+                         == f"{self.sensor:02X}")
+        if not (board_ok and sensor_ok):
+            return
+        try:
+            self.var_return.set(bool(cfg.get("return", True)))
+            self.var_save.set(bool(cfg.get("save", True)))
+            if cfg.get("n"):
+                self.var_n.set(str(cfg["n"]))
+            if cfg.get("unit"):
+                self.var_unit.set(str(cfg["unit"]))
+            if cfg.get("offset"):
+                self.var_offset.set(str(cfg["offset"]))
+            if cfg.get("count"):
+                self.var_count.set(str(cfg["count"]))
+            freq = str(cfg.get("freq") or "")
+            if self.sensor in ep.TIMER_SPECIAL_TYPES and freq:
+                self.var_freq.set(freq)
+            self.monitor.log("info", "定时采集：已套用上次保存的设置（配置\\定时采集.json）")
+        except Exception:                          # noqa: BLE001
+            pass
+
+    def _save_timer_cfg(self, params: bytes, mode: int) -> None:
+        cfg = dict(dk.DEFAULT_TIMER_CFG)
+        cfg.update({
+            "sensor": f"{self.sensor:02X}" if self.sensor else "",
+            "board": self.board.hex().upper() if self.board else "",
+            "module": self.module.hex().upper() if self.module else "",
+            "return": bool(mode & 0x01), "save": bool(mode & 0x02),
+            "n": self.var_n.get(), "unit": self.var_unit.get(),
+            "offset": self.var_offset.get(), "count": self.var_count.get(),
+            "freq": self.var_freq.get() if self.sensor in ep.TIMER_SPECIAL_TYPES else "",
+            "sent_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        try:
+            dk.save_timer_cfg(APP_DIR / "配置" / "定时采集.json", cfg)
+            self.monitor.log("info", "定时采集设置已保存（下次打开自动套用）")
+        except Exception as exc:                   # noqa: BLE001
+            self.monitor.log("warn", f"定时采集设置保存失败：{exc}")
+
+
+class TestDialog(tk.Toplevel):
+    """主页「功能测试…」：按当前发送目标一键跑一组安全指令，结果归档到 输出\\。
+
+    只走 功能测试.build_plan 的白名单（唤醒/读版本/读时钟/采集/读最近三组/读当前地址，
+    可选对时），绝不触碰 0x00/0x35/0x28/0x1B 等危险指令。
+    """
+
+    def __init__(self, master, monitor_tab: "MonitorTab", board: bytes,
+                 module: bytes) -> None:
+        super().__init__(master)
+        self.monitor = monitor_tab
+        self.board = board
+        self.module = module
+        try:
+            self.sensor = monitor_tab._home_sensor_code()
+        except Exception:                        # noqa: BLE001
+            self.sensor = None
+        self.title("功能测试（安全指令自检）")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+
+        self.var_timeout = tk.DoubleVar(value=5.0)
+        self.var_broadcast = tk.BooleanVar(value=bool(monitor_tab.var_broadcast.get()))
+        self._checkboxes: list[tuple[str, tk.BooleanVar]] = []
+
+        wrap = tk.Frame(self, bg=BG, padx=16, pady=12)
+        wrap.pack(fill="both", expand=True)
+        tk.Label(wrap, text="功能测试", bg=BG, fg=INK,
+                 font=("Microsoft YaHei UI", 11, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(wrap, text="按当前发送目标跑一组安全指令；每步超时；"
+                            "结果自动归档到 输出\\功能测试_*.txt。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).grid(
+            row=1, column=0, sticky="w", pady=(2, 8))
+        try:
+            tname = ep.TYPE_NAMES.get(self.sensor, "") if self.sensor else "自动识别"
+        except Exception:                       # noqa: BLE001
+            tname = "自动识别"
+        tk.Label(wrap, text=f"目标：{monitor_tab.var_name.get() or '(未命名)'}　"
+                            f"编码 {self.board.hex(' ').upper()}　"
+                            f"通讯号 {self.module.hex().upper()}　类型 {tname}",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).grid(
+            row=2, column=0, sticky="w", pady=(0, 8))
+
+        list_box = tk.LabelFrame(wrap, text=" 测试步骤（白名单，全部安全） ",
+                                 bg=BG, fg=SUB, padx=8, pady=6)
+        list_box.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        for key, text, default in [
+                ("wake", "唤醒（0x18，设备休眠时先叫醒）", True),
+                ("version", "读版本（0x11）", True),
+                ("clock", "读时钟（0x2B）", True),
+                ("collect", "采集（0x0A，模式 03 保存并返回，N=2）", True),
+                ("recent", "读最近三组（0x0E）", True),
+                ("addr", "读当前地址（0x03）", True),
+                ("time_sync", "对时（0x2C + 读回 0x2B 校验）", False),
+        ]:
+            v = tk.BooleanVar(value=default)
+            tk.Checkbutton(list_box, text=text, variable=v, bg=BG,
+                           activebackground=BG, selectcolor=BG, font=UI,
+                           anchor="w").grid(row=len(self._checkboxes), column=0,
+                                            sticky="w")
+            self._checkboxes.append((key, v))
+
+        row_cfg = tk.Frame(wrap, bg=BG)
+        row_cfg.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        ttk.Combobox(row_cfg, textvariable=self.var_timeout,
+                     values=[3.0, 5.0, 10.0, 30.0], width=6,
+                     state="readonly").pack(side="left")
+        tk.Label(row_cfg, text="秒/步 超时", bg=BG, fg=SUB, font=UI).pack(
+            side="left", padx=4)
+        tk.Checkbutton(row_cfg, text="广播模式", variable=self.var_broadcast,
+                       bg=BG, activebackground=BG, selectcolor=BG,
+                       font=UI).pack(side="left", padx=(16, 0))
+
+        self.txt_result = tk.Text(wrap, height=10, width=74, wrap="word",
+                                  font=("Consolas", 9), bg="#F8FAFC",
+                                  fg=INK, relief="solid", borderwidth=1)
+        self.txt_result.grid(row=5, column=0, sticky="ew", pady=(0, 8))
+        self.txt_result.configure(state="disabled")
+
+        btns = tk.Frame(wrap, bg=BG)
+        btns.grid(row=6, column=0, sticky="ew")
+        self.btn_run = ttk.Button(btns, text="开始测试", command=self.run_test)
+        self.btn_run.pack(side="left")
+        ttk.Button(btns, text="关闭", command=self._cancel).pack(side="right")
+
+        self._runner: ft.TestRunner | None = None
+        self._poll_job = None
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self.update_idletasks()
+        x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
+        y = master.winfo_rooty() + 120
+        self.geometry(f"+{x}+{y}")
+
+    # ------------------------------------------------------------ 文本区
+    def _print(self, text: str) -> None:
+        self.txt_result.configure(state="normal")
+        self.txt_result.insert("end", text + "\n")
+        self.txt_result.see("end")
+        self.txt_result.configure(state="disabled")
+
+    def _cancel(self) -> None:
+        if self._runner and self._runner.running:
+            self._runner.stop()
+        self._clear_poll()
+        self.destroy()
+
+    def _clear_poll(self) -> None:
+        if self._poll_job:
+            try:
+                self.after_cancel(self._poll_job)
+            except Exception:                     # noqa: BLE001
+                pass
+            self._poll_job = None
+
+    # ------------------------------------------------------------ 测试执行
+    def run_test(self) -> None:
+        if self._runner and self._runner.running:
+            return
+        if not (self.monitor.worker and self.monitor.worker.is_alive()):
+            messagebox.showwarning("还没打开串口",
+                                   "先点右上角「开始采集」打开串口，再跑功能测试。",
+                                   parent=self)
+            return
+        selected = [k for k, v in self._checkboxes if v.get()]
+        if "wake" not in selected:
+            selected.insert(0, "wake")
+        preset = "quick" if "collect" not in selected else "full"
+        try:
+            steps = ft.build_plan(self.module, self.board, sensor_code=self.sensor,
+                                  broadcast=self.var_broadcast.get(),
+                                  preset=preset,
+                                  include_time_sync="time_sync" in selected)
+        except Exception as exc:                 # noqa: BLE001
+            messagebox.showwarning("组测试计划失败", str(exc), parent=self)
+            return
+        # 白名单过滤：只保留勾选项对应的步骤（唤醒强制保留）
+        wanted = {k for k, v in self._checkboxes if v.get()}
+        label_map = {"wake": "唤醒", "version": "读版本", "clock": "读时钟",
+                     "collect": "采集", "recent": "读最近三组", "addr": "读当前地址"}
+        keep = {label_map[k] for k in wanted if k in label_map}
+        keep |= {"对时(本机)", "对时验证"} if "time_sync" in wanted else set()
+        keep.add("唤醒")
+        steps = [s for s in steps if s.label in keep]
+        if not steps:
+            self._print("没有可用的测试步骤。")
+            return
+        self._print(f"共 {len(steps)} 步，开始测试…（每步 {self.var_timeout.get():g} 秒超时）")
+        transport = LiveTransport(self, self.module, self.board, self.sensor,
+                                  self.var_broadcast.get())
+        runner = ft.TestRunner(steps, transport,
+                               timeout=float(self.var_timeout.get()),
+                               on_step=self._on_step, on_done=self._on_done)
+        self._runner = runner
+        try:
+            self.monitor.app.log_event("INFO", "serial", "test.run",
+                                       f"功能测试开始（{len(steps)} 步）",
+                                       f"目标 {self.board.hex().upper()}")
+        except Exception:                        # noqa: BLE001
+            pass
+        runner.start()
+        self._poll_job = self.after(200, self._poll)
+        self.btn_run.configure(state="disabled")
+
+    def _on_step(self, idx: int, step, status: str) -> None:
+        mark = {"pass": "✓ 通过", "fail": "✗ 失败", "timeout": "✗ 超时"}.get(status, status)
+        detail = ""
+        if self._runner and self._runner.results:
+            detail = self._runner.results[-1].get("detail") or ""
+        self._print(f"  {mark} {step.label}：{detail}")
+
+    def _on_done(self, rows: list[dict]) -> None:
+        self._clear_poll()
+        self.btn_run.configure(state="normal")
+        ok = sum(1 for r in rows if r["status"] == "pass")
+        self._print(f"\n测试完成：{ok}/{len(rows)} 通过"
+                    + ("" if ok == len(rows) else "（有失败项，见上方明细）"))
+        try:
+            report = ft.archive_report(
+                {"time": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                 "device": self.monitor.var_name.get(),
+                 "type": ep.TYPE_NAMES.get(self.sensor, "") if self.sensor else "自动识别",
+                 "broadcast": self.var_broadcast.get(),
+                 "preset": "full" if len(rows) > 5 else "quick",
+                 "board": self.board.hex().upper(),
+                 "module": self.module.hex().upper(),
+                 "sensor": f"0x{self.sensor:02X}" if self.sensor else "自动"},
+                rows, APP_DIR / "输出")
+            self._print(f"报告已归档：{report}")
+            self.monitor.app.log_event("INFO", "serial", "test.done",
+                                       f"功能测试 {ok}/{len(rows)} 通过", str(report))
+        except Exception as exc:                 # noqa: BLE001
+            self._print(f"报告归档失败：{exc}")
+
+    def _poll(self) -> None:
+        self._poll_job = None
+        if not self._runner or not self._runner.running:
+            return
+        self._runner.poll()
+        self._poll_job = self.after(200, self._poll)
+
+
+class LiveTransport:
+    """功能测试的活设备传输层：帧从监控台 send_now 发，应答从 Recorder.replies 增量取。
+
+    replies 是尾部 500 条的环形缓冲：用 recv_time（字符串时间戳）记录已见位置，
+    每次 drain 只解析新游标之后的行；指令码匹配保证只认当前设备的回答。
+    """
+
+    def __init__(self, dialog: "TestDialog", module: bytes, board: bytes,
+                 sensor: int | None, broadcast: bool) -> None:
+        self._dialog = dialog
+        self._board_short = board[5:7].hex().upper() if len(board) >= 7 else ""
+        self._broadcast = broadcast
+        self._cursor = ""
+
+    def send(self, frame: bytes) -> None:
+        mon = self._dialog.monitor
+        mon.var_send.set(" ".join(f"{b:02X}" for b in frame))
+        mon.log("info", f"功能测试发送 {len(frame)} 字节：{mon.var_send.get()}")
+        if not mon.send_now(frame):
+            raise RuntimeError("串口发送失败（worker 已断开？）")
+
+    def drain(self) -> list[dict]:
+        out: list[dict] = []
+        rec = self._dialog.monitor.rec
+        if not rec:
+            return out
+        with rec.lock:
+            rows = [dict(r) for r in rec.replies]
+        for row in rows:
+            t = str(row.get("recv_time") or "")
+            if self._cursor and t <= self._cursor:
+                continue
+            if t:
+                self._cursor = t
+            try:
+                parsed = ep.parse_reply(bytes.fromhex(str(row.get("raw_hex", "")).replace(" ", "")))
+            except Exception:                     # noqa: BLE001
+                parsed = dict(row)
+            if not self._dialog.var_broadcast.get():
+                # dev_full 是 14 位主板号 HEX；后 4 位 = 7 字节板号的 5..6 字节
+                full = str(parsed.get("dev_full", "") or "").upper()
+                if self._board_short and len(full) >= 14 \
+                        and full[10:14] != self._board_short:
+                    continue
+            out.append(parsed)
+        return out
 
 class UpgradeDialog(tk.Toplevel):
     """升级工作台程序：本地安装程序/升级包，或 GitHub Release 自动检查。
@@ -3723,11 +4089,53 @@ class SettingsDialog(tk.Toplevel):
 
         self.var_state = tk.StringVar(value="未验证")
         tk.Label(wrap, textvariable=self.var_state, bg=BG, fg=SUB,
-                 font=("Microsoft YaHei UI", 9), wraplength=420, justify="left"
-                 ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 4))
+                  font=("Microsoft YaHei UI", 9), wraplength=420, justify="left"
+                  ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 4))
 
+        # ---- 主页快捷按钮（v1.34）----
+        self.ui_row = 7
+        qf = tk.LabelFrame(wrap, text=" 主页快捷按钮（可增删，点「保存」生效） ",
+                           bg=BG, fg=SUB, padx=10, pady=8)
+        qf.grid(row=self.ui_row, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        self._home_btns = [dict(b) for b in
+                           dk.load_home_buttons(APP_DIR / "配置" / "主页快捷按钮.json")]
+        self._qf = qf
+
+        lf = tk.Frame(qf, bg=BG)
+        lf.pack(fill="both", expand=True)
+        self.lb_home_btns = tk.Listbox(lf, height=min(len(self._home_btns) or 2, 6),
+                                       selectmode="single",
+                                       width=36, exportselection=False)
+        self.lb_home_btns.pack(side="left", fill="both", expand=True)
+        self._render_home_btns()
+
+        bf = tk.Frame(qf, bg=BG)
+        bf.pack(side="left", fill="y", padx=(8, 0))
+        ttk.Button(bf, text="上移", command=self._home_btn_move_up).pack(pady=2)
+        ttk.Button(bf, text="删除", command=self._home_btn_del).pack(pady=2)
+
+        ed = tk.Frame(lf, bg=BG)
+        ed.pack(fill="x", pady=(8, 0))
+        ttk.Label(ed, text="按钮名称", bg=BG).pack(side="left")
+        self.var_hb_label = tk.StringVar()
+        ttk.Entry(ed, textvariable=self.var_hb_label, width=10).pack(side="left", padx=(4, 10))
+        ttk.Label(ed, text="指令码(HEX)", bg=BG).pack(side="left")
+        self.var_hb_code = tk.StringVar()
+        ttk.Entry(ed, textvariable=self.var_hb_code, width=6).pack(side="left", padx=(4, 10))
+        ttk.Label(ed, text="参数(HEX，可留空)", bg=BG).pack(side="left")
+        self.var_hb_params = tk.StringVar()
+        ttk.Entry(ed, textvariable=self.var_hb_params, width=10).pack(side="left", padx=(4, 10))
+        ttk.Button(ed, text="添加", command=self._home_btn_add).pack(side="left", padx=(4, 0))
+        ttk.Button(ed, text="修改选中", command=self._home_btn_edit).pack(side="left", padx=(8, 0))
+        ttk.Button(ed, text="恢复默认", command=self._home_btn_reset).pack(side="left", padx=(8, 0))
+        self.var_hb_hint = tk.StringVar(value="留空参数 = 用协议默认参数；指令码如 0x0A 写 0A")
+        tk.Label(ed, textvariable=self.var_hb_hint, bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8)).grid(row=1, column=0, columnspan=3,
+                                                       sticky="w", pady=(4, 0))
+
+        self.ui_row += 1
         upd = tk.LabelFrame(wrap, text=" 程序更新 ", bg=BG, fg=SUB, padx=10, pady=8)
-        upd.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        upd.grid(row=self.ui_row, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self.btn_update_local = ttk.Button(upd, text="本地文件更新", command=self.update_local)
         self.btn_update_local.pack(side="left")
         self.btn_update_check = ttk.Button(upd, text="检测更新", command=self.check_update)
@@ -3739,15 +4147,74 @@ class SettingsDialog(tk.Toplevel):
                  font=("Microsoft YaHei UI", 8)).pack(side="right")
         self.var_update_status = tk.StringVar(value="")
         tk.Label(wrap, textvariable=self.var_update_status, bg=BG, fg=SUB,
-                 font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
-                 ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
+                  font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
+                  ).grid(row=self.ui_row + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         btns = tk.Frame(wrap, bg=BG)
-        btns.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        btns.grid(row=self.ui_row + 2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self.btn_test = ttk.Button(btns, text="验证连接", command=self.test)
         self.btn_test.pack(side="left")
         ttk.Button(btns, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(btns, text="保存", command=self.save).pack(side="right", padx=(0, 8))
+
+    # -------------------------------------------------- 主页快捷按钮编辑（v1.34）
+    def _render_home_btns(self) -> None:
+        self.lb_home_btns.delete(0, "end")
+        for b in self._home_btns:
+            self.lb_home_btns.insert("end",
+                                     f"  {b.get('label') or '?'}  →  0x{b.get('code', ''):02X}"
+                                     + (f"（参数 {b['params']}）" if b.get("params") else "（无参数）"))
+
+    def _home_btn_sel(self) -> int:
+        sel = self.lb_home_btns.curselection()
+        return sel[0] if sel else -1
+
+    def _home_btn_move_up(self) -> None:
+        i = self._home_btn_sel()
+        if i > 0:
+            self._home_btns[i - 1], self._home_btns[i] = (self._home_btns[i],
+                                                           self._home_btns[i - 1])
+            self._render_home_btns()
+            self.lb_home_btns.selection_set(i - 1)
+
+    def _home_btn_del(self) -> None:
+        i = self._home_btn_sel()
+        if i >= 0:
+            self._home_btns.pop(i)
+            self._render_home_btns()
+
+    def _home_btn_add(self) -> None:
+        label = self.var_hb_label.get().strip() or "按钮"
+        code = self.var_hb_code.get().strip().replace("0x", "").upper()
+        try:
+            int(code, 16)
+        except ValueError:
+            messagebox.showwarning("指令码有误", f"0x{code} 不是合法的十六进制指令码", parent=self)
+            return
+        params = self.var_hb_params.get().strip().replace(" ", "").replace(",", "")
+        if params:
+            try:
+                dk.parse_hex(params)
+            except ValueError as exc:
+                messagebox.showwarning("参数有误", str(exc), parent=self)
+                return
+        self._home_btns.append({"label": label, "code": code, "params": params})
+        self._render_home_btns()
+        self.lb_home_btns.selection_set(len(self._home_btns) - 1)
+
+    def _home_btn_edit(self) -> None:
+        i = self._home_btn_sel()
+        if i < 0:
+            self.var_hb_hint.set("先在左边选中要改的按钮（再点「修改选中」会应用输入框内容）")
+            return
+        b = self._home_btns[i]
+        self.var_hb_label.set(b.get("label", ""))
+        self.var_hb_code.set(b.get("code", ""))
+        self.var_hb_params.set(b.get("params", ""))
+
+    def _home_btn_reset(self) -> None:
+        self._home_btns = [dict(b) for b in dk.DEFAULT_HOME_BUTTONS]
+        self._render_home_btns()
 
         self.update_idletasks()
         x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
@@ -3841,6 +4308,11 @@ class SettingsDialog(tk.Toplevel):
             messagebox.showwarning("还差一点", "接口地址和模型都要填。", parent=self)
             return
         ai_bridge.save_config(self.cfg_path, cfg)
+        try:
+            dk.save_home_buttons(APP_DIR / "配置" / "主页快捷按钮.json", self._home_btns)
+        except Exception as exc:                       # noqa: BLE001
+            messagebox.showwarning("快捷按钮保存失败", f"AI 设置已保存，但快捷按钮没存上：{exc}",
+                                  parent=self)
         if self.on_saved:
             self.on_saved()
         self.destroy()

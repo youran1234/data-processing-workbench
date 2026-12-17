@@ -90,6 +90,59 @@ def save_marks(path: Path, items: list[dict]) -> None:
     _save_json(path, items)
 
 
+# ---------------------------------------------------------------- 主页快捷按钮 / 定时采集设置（v1.34）
+DEFAULT_HOME_BUTTONS: list[dict] = [
+    {"label": "唤醒", "code": "18", "params": ""},
+    {"label": "采集数据", "code": "0A", "params": ""},
+]
+
+
+def load_home_buttons(path: Path) -> list[dict]:
+    """主页快捷按钮 [{label, code(2位HEX), params(HEX, 空=用协议默认)}。"""
+    items = _load_json(path, DEFAULT_HOME_BUTTONS)
+    out: list[dict] = []
+    for it in items:
+        code = str(it.get("code", "")).replace("0x", "").upper()
+        try:
+            int(code, 16)
+        except ValueError:
+            continue
+        out.append({"label": str(it.get("label") or code), "code": code,
+                    "params": str(it.get("params", ""))})
+    return out or [dict(b) for b in DEFAULT_HOME_BUTTONS]
+
+
+def save_home_buttons(path: Path, items: list[dict]) -> None:
+    _save_json(path, items)
+
+
+DEFAULT_TIMER_CFG: dict = {"sensor": "", "board": "", "module": "",
+                           "return": True, "save": True, "n": "10",
+                           "unit": "分钟", "offset": "2", "count": "1",
+                           "freq": "", "sent_at": ""}
+
+
+def load_timer_cfg(path: Path) -> dict:
+    """定时采集设置（单份，按 传感器+板号 匹配则自动套用；发送成功后回写）。"""
+    out = dict(DEFAULT_TIMER_CFG)
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k in DEFAULT_TIMER_CFG:
+                    if k in data:
+                        out[k] = data[k]
+    except Exception:
+        pass
+    return out
+
+
+def save_timer_cfg(path: Path, cfg: dict) -> None:
+    merged = dict(DEFAULT_TIMER_CFG)
+    merged.update({k: v for k, v in (cfg or {}).items() if k in DEFAULT_TIMER_CFG})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+
 # ---------------------------------------------------------------- 变量替换
 _VAR = re.compile(r"\$\{(\w+)\}")
 
