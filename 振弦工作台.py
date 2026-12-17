@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.34 · 2026-12-17"
+APP_VERSION = "v1.35 · 2026-12-17"
 
 import pandas as pd  # noqa: E402
 
@@ -311,6 +311,10 @@ class MonitorTab(ttk.Frame):
         self.var_port = tk.StringVar(value="COM4")
         self.var_baud = tk.StringVar(value="38400")
         self.var_win = tk.StringVar(value="30 分钟")
+        dcfg = dk.load_display_cfg(APP_DIR / "配置" / "显示参数.json")
+        self.var_disp_min = tk.StringVar(value=str(dcfg["win_min"]))
+        self.var_disp_max = tk.StringVar(value=str(dcfg["win_max"]))
+        self._disp_job: str = ""
         self.var_dev = tk.StringVar(value="")
         self.var_series: dict[str, tk.BooleanVar] = {}
         self._series_defs: list[dict] = []
@@ -339,6 +343,15 @@ class MonitorTab(ttk.Frame):
                                    width=9, state="readonly")
         self.cb_win.pack(side="left")
         self.cb_win.bind("<<ComboboxSelected>>", lambda _e: self._on_view_changed())
+
+        lab("最小显示").pack(side="left", padx=(10, 4))
+        tk.Spinbox(bar, textvariable=self.var_disp_min, from_=1, to=5760, width=4,
+                   bg=CARD, font=UI).pack(side="left")
+        lab("最大显示").pack(side="left", padx=(10, 4))
+        tk.Spinbox(bar, textvariable=self.var_disp_max, from_=1, to=5760, width=4,
+                   bg=CARD, font=UI).pack(side="left")
+        for _v in (self.var_disp_min, self.var_disp_max):
+            _v.trace_add("write", self._on_disp_changed)
 
         lab("设备").pack(side="left", padx=(10, 4))
         self.cb_dev = ttk.Combobox(bar, textvariable=self.var_dev, width=13, state="readonly")
@@ -1680,6 +1693,42 @@ class MonitorTab(ttk.Frame):
         self.redraw()
         self._update_kpi()
 
+    # ---------- 固定显示窗口（v1.35：任务管理器式 X 轴）
+    def _disp_mins(self, var, default: int) -> int:
+        try:
+            v = int(str(var.get()).strip() or default)
+        except ValueError:
+            v = default
+        return min(max(v, 1), 5760)
+
+    def _axis_span(self, rows: list[dict]) -> tuple:
+        """X 轴固定窗口（任务管理器式）：右端 = 最新数据时刻；
+        跨度 = clamp(窗口选择或自然跨度, 最小显示, 最大显示) 分钟，左侧允许留白。"""
+        t1 = rows[-1]["ts"]
+        mins = dict(WINDOWS)[self.var_win.get()]
+        natural = mins * 60 if mins else max((t1 - rows[0]["ts"]).total_seconds(), 1.0)
+        lo = self._disp_mins(self.var_disp_min, 5) * 60
+        hi = self._disp_mins(self.var_disp_max, 180) * 60
+        if hi < lo:
+            hi = lo
+        span = min(max(natural, lo), hi)
+        return t1 - dt.timedelta(seconds=span), t1, span
+
+    def _on_disp_changed(self, *_a) -> None:
+        """最小/最大显示时间变更：自动持久化 + 防抖重画。"""
+        self._save_disp_cfg()
+        if getattr(self, "_disp_job", ""):
+            self.after_cancel(self._disp_job)
+        self._disp_job = self.after(150, self.redraw)
+
+    def _save_disp_cfg(self) -> None:
+        try:
+            dk.save_display_cfg(APP_DIR / "配置" / "显示参数.json",
+                               {"win_min": self._disp_mins(self.var_disp_min, 5),
+                                "win_max": self._disp_mins(self.var_disp_max, 180)})
+        except Exception:
+            pass
+
     def _series_defs_for(self, rows: list[dict], type_code: int | None = None) -> list[dict]:
         code = type_code
         if code is None and rows:
@@ -1831,11 +1880,13 @@ class MonitorTab(ttk.Frame):
             prev = r["ts"]
         self._draw_segments(c, pts, d["color"], d.get("width", 2), d.get("dash"))
 
-    def _draw_time_axis(self, c, rows, px, span, x0, x1, y0, y1, h) -> None:
+    def _draw_time_axis(self, c, t0, t1, px, span, x0, x1, y0, y1, h) -> None:
+        """时间轴对齐 t0~t1（固定窗口；跨度大时自动带日期）。"""
         step = pick_step(span)
-        fmt = "%H:%M:%S" if span <= 3600 else "%H:%M"
-        t, ticks = rows[0]["ts"], []
-        while t <= rows[-1]["ts"] and len(ticks) < 12:
+        fmt = ("%H:%M:%S" if span <= 3600
+               else "%H:%M" if span <= 21600 else "%m-%d %H:%M")
+        t, ticks = t0, []
+        while t <= t1 and len(ticks) < 12:
             ticks.append(t)
             t += dt.timedelta(seconds=step)
         for t in ticks:
@@ -1846,13 +1897,15 @@ class MonitorTab(ttk.Frame):
         c.create_text((x0 + x1) / 2, h - 12, text="时间", fill=SUB,
                       font=("Microsoft YaHei UI", 9))
 
-    def _hover_series(self, c, rows, sel, px, ymaps, x0, x1, y0, y1) -> None:
+    def _hover_series(self, c, rows, sel, px, ymaps, x0, x1, y0, y1, t0, span) -> None:
         hov = self._hover
         if not (hov and x0 <= hov[0] <= x1) or not rows:
             return
         frac = (hov[0] - x0) / max(x1 - x0, 1)
-        idx = min(len(rows) - 1, max(0, round(frac * (len(rows) - 1))))
-        r = rows[idx]
+        target = t0 + dt.timedelta(seconds=frac * span)
+        if target < rows[0]["ts"] - dt.timedelta(seconds=1):
+            return  # 落在左侧留白区（固定窗口比数据长）不显示提示框
+        r = min(rows, key=lambda x: abs((x["ts"] - target).total_seconds()))
         x = px(r["ts"])
         c.create_line(x, y0, x, y1, fill="#9CA3AF", dash=(4, 3))
         lines = [f"{r['ts']:%m-%d %H:%M:%S}  {r.get('dev', '')}"]
@@ -1941,8 +1994,7 @@ class MonitorTab(ttk.Frame):
         has_right = bool(fsel and tsel)
         R = 78 if has_right else 30
         x0, x1, y0, y1 = L, w - R, T, h - B
-        t0, t1 = rows[0]["ts"], rows[-1]["ts"]
-        span = max((t1 - t0).total_seconds(), 1.0)
+        t0, t1, span = self._axis_span(rows)
 
         def px(ts):
             return x0 + (ts - t0).total_seconds() / span * (x1 - x0)
@@ -1977,7 +2029,7 @@ class MonitorTab(ttk.Frame):
                               fill="#6E8C63", font=("Microsoft YaHei UI", 8))
                 v += tstep
 
-        self._draw_time_axis(c, rows, px, span, x0, x1, y0, y1, h)
+        self._draw_time_axis(c, t0, t1, px, span, x0, x1, y0, y1, h)
         for d in sel:
             ymap = pyf if d["field"] == "f" else pyt
             self._plot_series(c, rows, d, ymap, px)
@@ -1998,7 +2050,7 @@ class MonitorTab(ttk.Frame):
             lx += max(48, 12 * len(d["legend"]) + 32)
         self._hover_series(c, rows, sel, px,
                            {d["id"]: (pyf if d["field"] == "f" else pyt) for d in sel},
-                           x0, x1, y0, y1)
+                           x0, x1, y0, y1, t0, span)
 
     def _redraw_generic(self, rows: list[dict], sel: list[dict] | None = None) -> None:
         """非应力应变/裂缝类型：只画勾选的数值字段；按单位最多分成左右两轴。"""
@@ -2051,8 +2103,7 @@ class MonitorTab(ttk.Frame):
         L, T, B = 74, 52, 46
         R = 78 if axis_count == 2 else 30
         x0, x1, y0, y1 = L, w - R, T, h - B
-        t0, t1 = rows[0]["ts"], rows[-1]["ts"]
-        span = max((t1 - t0).total_seconds(), 1.0)
+        t0, t1, span = self._axis_span(rows)
 
         def px(ts):
             return x0 + (ts - t0).total_seconds() / span * (x1 - x0)
@@ -2082,7 +2133,7 @@ class MonitorTab(ttk.Frame):
                               fill="#6E8C63", font=("Microsoft YaHei UI", 8))
                 v += step1
 
-        self._draw_time_axis(c, rows, px, span, x0, x1, y0, y1, h)
+        self._draw_time_axis(c, t0, t1, px, span, x0, x1, y0, y1, h)
         for d in sel:
             self._plot_series(c, rows, d, py0 if d["axis"] == 0 else py1, px)
         left_title = self._axis_title(sel, 0, units[0] if units else "")
@@ -2102,7 +2153,7 @@ class MonitorTab(ttk.Frame):
             lx += max(70, 12 * len(d["label"]) + 34)
         self._hover_series(c, rows, sel, px,
                            {d["id"]: (py0 if d["axis"] == 0 else py1) for d in sel},
-                           x0, x1, y0, y1)
+                           x0, x1, y0, y1, t0, span)
 
 
 class ParseTab(ttk.Frame):

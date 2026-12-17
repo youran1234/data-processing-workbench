@@ -143,6 +143,39 @@ def save_timer_cfg(path: Path, cfg: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
 
+
+DEFAULT_DISPLAY_CFG: dict = {"win_min": 5, "win_max": 180}
+
+
+def load_display_cfg(path: Path) -> dict:
+    """看板 X 轴固定显示窗口（分钟）：win_min=最小显示，win_max=最大显示。"""
+    out = dict(DEFAULT_DISPLAY_CFG)
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k in DEFAULT_DISPLAY_CFG:
+                    if k in data:
+                        try:
+                            out[k] = int(data[k])
+                        except (TypeError, ValueError):
+                            pass
+    except Exception:
+        pass
+    return out
+
+
+def save_display_cfg(path: Path, cfg: dict) -> None:
+    merged = dict(DEFAULT_DISPLAY_CFG)
+    for k in DEFAULT_DISPLAY_CFG:
+        if k in (cfg or {}):
+            try:
+                merged[k] = int(cfg[k])
+            except (TypeError, ValueError):
+                pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+
 # ---------------------------------------------------------------- 变量替换
 _VAR = re.compile(r"\$\{(\w+)\}")
 
