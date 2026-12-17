@@ -183,15 +183,18 @@ class TestRunner:
     """
 
     def __init__(self, steps: list[Step], transport, timeout: float = 5.0,
-                 on_step=None, on_done=None, now_fn=None) -> None:
+                 on_step=None, on_done=None, now_fn=None,
+                 interval_ms=None) -> None:
         self.steps = list(steps)
         self.transport = transport
         self.timeout = timeout
         self.on_step = on_step
         self.on_done = on_done
         self._now = now_fn or time.monotonic
+        self._interval_ms = interval_ms          # code -> 该命令后到下一条前的等待(ms)
         self._idx = -1
         self._t0 = 0.0
+        self._wait_until = 0.0
         self._finished = False
         self._stopped = False
         self.results: list[dict] = []
@@ -208,7 +211,8 @@ class TestRunner:
         if not self.steps:
             self._finish()
             return
-        self._advance()
+        self._idx = 0
+        self._send_current()
 
     def stop(self) -> None:
         if not self._finished:
@@ -219,6 +223,11 @@ class TestRunner:
         """推进一步；返回是否已结束。调用方在 finished 为真时停止轮询。"""
         if self._finished:
             return True
+        if self._wait_until:
+            if self._now() < self._wait_until:
+                return False
+            self._wait_until = 0.0
+            self._send_current()
         step = self.steps[self._idx]
         matched = self._match(step)
         if matched is not None:
@@ -237,6 +246,20 @@ class TestRunner:
         return self._finished
 
     # -- 内部
+    def _delay_ms(self, code: int | None) -> float:
+        """该指令发出后、下一条指令前的等待毫秒数（可配置，默认 0）。"""
+        if self._interval_ms is None:
+            return 0.0
+        try:
+            return max(0.0, float(self._interval_ms(code)))
+        except Exception:                                  # noqa: BLE001
+            return 0.0
+
+    def _send_current(self) -> None:
+        step = self.steps[self._idx]
+        self._t0 = self._now()
+        self.transport.send(step.frame)
+
     def _match(self, step: Step) -> dict | None:
         for row in self.transport.drain():
             if row.get("cmd") == step.expected_cmd:
@@ -252,13 +275,17 @@ class TestRunner:
         return True, "收到应答"
 
     def _advance(self) -> None:
+        prev = self.steps[self._idx]
+        delay = self._delay_ms(prev.expected_cmd)
         self._idx += 1
         if self._idx >= len(self.steps):
             self._finish()
             return
-        step = self.steps[self._idx]
-        self._t0 = self._now()
-        self.transport.send(step.frame)
+        if delay > 0:
+            self._wait_until = self._now() + delay / 1000.0
+        else:
+            self._wait_until = 0.0
+            self._send_current()
 
     def _record(self, step: Step, status: str, detail: str, row: dict | None) -> None:
         self.results.append({

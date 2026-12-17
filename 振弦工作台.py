@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.35 · 2026-12-17"
+APP_VERSION = "v1.36 · 2026-12-17"
 
 import pandas as pd  # noqa: E402
 
@@ -307,6 +307,9 @@ class MonitorTab(ttk.Frame):
         self.rec = None
         self.worker = None
         self._hover = None
+        self._tx_queue: list[bytes] = []
+        self._tx_total = 0
+        self._tx_done = 0
 
         self.var_port = tk.StringVar(value="COM4")
         self.var_baud = tk.StringVar(value="38400")
@@ -946,6 +949,15 @@ class MonitorTab(ttk.Frame):
         except ValueError as exc:
             messagebox.showwarning("发送内容有误", str(exc))
             return False
+        # v1.36：一次塞进来多条协议帧时，按「设置 → 命令间隔」逐帧发送
+        frames = dk.split_command_frames(payload)
+        if len(frames) > 1:
+            self._send_frames(frames)
+            return True
+        self._send_frame(payload)
+        return True
+
+    def _send_frame(self, payload: bytes) -> None:
         self.worker.send(payload)
         try:
             lvl = "DEBUG" if self.var_timer.get() else "INFO"
@@ -954,7 +966,36 @@ class MonitorTab(ttk.Frame):
         except Exception:                         # noqa: BLE001
             pass
         self.app.say(f"已发送 {len(payload)} 字节")
-        return True
+
+    def _send_frames(self, frames: list[bytes]) -> None:
+        """多条协议帧：从上一条发出算起，等它配置的间隔到了再发下一条（v1.36）。"""
+        self._tx_queue = list(frames)
+        self._tx_total = len(self._tx_queue)
+        self._tx_done = 0
+        self._tx_tick()
+
+    def _tx_tick(self) -> None:
+        if not self._tx_queue:
+            return
+        if not (self.worker and self.worker.is_alive()):
+            self._tx_queue = []
+            self.log("warn", "串口已关闭，剩余指令未发送")
+            return
+        frame = self._tx_queue.pop(0)
+        self._tx_done += 1
+        self.worker.send(frame)
+        try:
+            self.app.log_event("INFO", "serial", "serial.tx_user",
+                               f"连续发送 {self._tx_done}/{self._tx_total}：{len(frame)} 字节",
+                               frame.hex(" ").upper())
+        except Exception:                         # noqa: BLE001
+            pass
+        self.app.say(f"已发送 {self._tx_done}/{self._tx_total} 条")
+        if not self._tx_queue:
+            return
+        cmd = frame[14] if len(frame) > 14 else None   # 帧内指令码：mod(3)+02+mod(3)+bid(7)+cmd
+        intv = dk.load_cmd_intervals(APP_DIR / "配置" / "命令间隔.json")
+        self.after(dk.cmd_interval_ms(intv, cmd), self._tx_tick)
 
     def toggle_timer(self) -> None:
         if self.var_timer.get():
@@ -3581,7 +3622,8 @@ class TimerDialog(tk.Toplevel):
                     pass
             else:
                 self.var_status.set("定时帧发送失败")
-        self.monitor.after(350, send_timer)
+        intv = dk.load_cmd_intervals(APP_DIR / "配置" / "命令间隔.json")
+        self.monitor.after(dk.cmd_interval_ms(intv, 0x2C), send_timer)
 
     # -------------------------------------------------- v1.34 定时设置持久化
     def _apply_timer_cfg(self) -> None:
@@ -3780,12 +3822,15 @@ class TestDialog(tk.Toplevel):
         if not steps:
             self._print("没有可用的测试步骤。")
             return
-        self._print(f"共 {len(steps)} 步，开始测试…（每步 {self.var_timeout.get():g} 秒超时）")
+        self._print(f"共 {len(steps)} 步，开始测试…（每步 {self.var_timeout.get():g} 秒超时，"
+                    f"步间间隔按 设置 → 命令间隔）")
         transport = LiveTransport(self, self.module, self.board, self.sensor,
                                   self.var_broadcast.get())
+        intv = dk.load_cmd_intervals(APP_DIR / "配置" / "命令间隔.json")
         runner = ft.TestRunner(steps, transport,
                                timeout=float(self.var_timeout.get()),
-                               on_step=self._on_step, on_done=self._on_done)
+                               on_step=self._on_step, on_done=self._on_done,
+                               interval_ms=lambda code: dk.cmd_interval_ms(intv, code))
         self._runner = runner
         try:
             self.monitor.app.log_event("INFO", "serial", "test.run",
@@ -3794,7 +3839,7 @@ class TestDialog(tk.Toplevel):
         except Exception:                        # noqa: BLE001
             pass
         runner.start()
-        self._poll_job = self.after(200, self._poll)
+        self._poll_job = self.after(50, self._poll)
         self.btn_run.configure(state="disabled")
 
     def _on_step(self, idx: int, step, status: str) -> None:
@@ -3832,7 +3877,7 @@ class TestDialog(tk.Toplevel):
         if not self._runner or not self._runner.running:
             return
         self._runner.poll()
-        self._poll_job = self.after(200, self._poll)
+        self._poll_job = self.after(50, self._poll)
 
 
 class LiveTransport:
@@ -4087,14 +4132,21 @@ class UpgradeDialog(tk.Toplevel):
 
 
 class SettingsDialog(tk.Toplevel):
-    """右上角「⚙ 设置」：AI 接口配置 + 程序更新（本地文件 / 检测更新）。"""
+    """右上角「⚙ 设置」：按类型分类的按钮导航（AI 接口 / 主页快捷按钮 / 命令间隔 / 程序更新）。
+
+    v1.36 改动：窗口放大并可拖动缩放，左侧分类按钮切换页面，每页可滚动，
+    不再因为内容过长把底部按钮挤出窗口；同时支持按指令自定义「下一条之前的间隔」。
+    """
+
+    PAGES = [("ai", "AI 接口"), ("buttons", "主页快捷按钮"),
+             ("intervals", "命令间隔"), ("update", "程序更新")]
 
     def __init__(self, master, cfg_path: Path, on_saved=None,
                  app_dir: Path | None = None) -> None:
         super().__init__(master)
         self.title("设置")
         self.configure(bg=BG)
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.transient(master)
         self.grab_set()
         self.cfg_path = Path(cfg_path)
@@ -4104,121 +4156,259 @@ class SettingsDialog(tk.Toplevel):
         self._update_busy = False
         cfg = ai_bridge.load_config(self.cfg_path)
         self._saved_cfg = cfg
+        self._cmd_intervals = dk.load_cmd_intervals(self.app_dir / "配置" / "命令间隔.json")
+        self._cmd_vars: dict[int, tk.StringVar] = {}
+        self._page_frames: dict[str, tk.Frame] = {}
+        self._nav_btns: dict[str, tk.Button] = {}
+        self._cur_page = ""
 
-        wrap = tk.Frame(self, bg=BG, padx=18, pady=14)
-        wrap.pack(fill="both", expand=True)
-        tk.Label(wrap, text="设置", bg=BG, fg=INK,
-                 font=("Microsoft YaHei UI", 11, "bold")).grid(row=0, column=0, columnspan=3, sticky="w")
-        tk.Label(wrap, text="AI 接口用于分析页调用模型；不填 Key 也能导出 .md。"
-                            "程序更新只替换程序文件，数据库/数据/日志/配置原地保留。",
+        head = tk.Frame(self, bg=BG, padx=18, pady=12)
+        head.pack(side="top", fill="x")
+        tk.Label(head, text="设置", bg=BG, fg=INK,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        tk.Label(head, text="左侧按类型切换；窗口可拖动放大，页面内容可滚动查看。",
                  bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
-                 ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 10))
+                 ).pack(side="left", padx=(12, 0))
 
-        tk.Label(wrap, text="服务预设", bg=BG, fg=SUB, font=UI).grid(row=2, column=0, sticky="w", pady=4)
+        bottom = tk.Frame(self, bg=BG, padx=18, pady=10)
+        bottom.pack(side="bottom", fill="x")
+        self.btn_test = ttk.Button(bottom, text="验证连接", command=self.test)
+        self.btn_test.pack(side="left")
+        ttk.Button(bottom, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(bottom, text="保存", command=self.save).pack(side="right", padx=(0, 8))
+        tk.Label(bottom, text="点「保存」后生效；验证连接只对「AI 接口」页有意义。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
+                 ).pack(side="left", padx=(10, 0))
+
+        body = tk.Frame(self, bg=BG, padx=18)
+        body.pack(side="top", fill="both", expand=True)
+
+        nav = tk.Frame(body, bg=BG)
+        nav.pack(side="left", fill="y", padx=(0, 12))
+        for key, text in self.PAGES:
+            b = tk.Button(nav, text=text, width=14, anchor="w", relief="flat", bd=0,
+                          padx=12, pady=9, bg="#EEF2FF", fg="#1F4E78",
+                          activebackground="#DBEAFE",
+                          font=("Microsoft YaHei UI", 10, "bold"),
+                          command=lambda k=key: self.show_page(k))
+            b.pack(fill="x", pady=(0, 6))
+            self._nav_btns[key] = b
+
+        self._host = tk.Frame(body, bg=BG)
+        self._host.pack(side="left", fill="both", expand=True)
+
+        self._build_ai_page()
+        self._build_buttons_page()
+        self._build_intervals_page()
+        self._build_update_page()
+        self.show_page("ai")
+
+        self.geometry("920x660")
+        self.minsize(780, 560)
+        self.update_idletasks()
+        x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
+        y = master.winfo_rooty() + max(40, (master.winfo_height() - self.winfo_height()) // 3)
+        self.geometry(f"+{x}+{y}")
+
+    # -------------------------------------------------- 页面骨架
+    def _scroll_area(self, parent: tk.Frame) -> tk.Frame:
+        """给一页套上可滚动画布：内容放不下时用滚轮或右侧滚动条。"""
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=BG, padx=14, pady=12)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def on_wheel(ev):
+            canvas.yview_scroll(-1 if getattr(ev, "delta", 0) > 0 else 1, "units")
+
+        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", on_wheel))
+        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+        return inner
+
+    def _new_page(self, key: str) -> tk.Frame:
+        outer = tk.Frame(self._host, bg=BG)
+        self._page_frames[key] = outer
+        return self._scroll_area(outer)
+
+    def show_page(self, key: str) -> None:
+        for k, f in self._page_frames.items():
+            if k == key:
+                f.pack(fill="both", expand=True)
+            else:
+                f.pack_forget()
+        for k, b in self._nav_btns.items():
+            if k == key:
+                b.configure(bg="#1D4ED8", fg="white", activebackground="#1E40AF")
+            else:
+                b.configure(bg="#EEF2FF", fg="#1F4E78", activebackground="#DBEAFE")
+        self._cur_page = key
+
+    # -------------------------------------------------- 页 1：AI 接口
+    def _build_ai_page(self) -> None:
+        cfg = self._saved_cfg
+        p = self._new_page("ai")
+        tk.Label(p, text="AI 接口用于分析页调用模型；不填 Key 也能导出 .md。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
+                 ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        tk.Label(p, text="服务预设", bg=BG, fg=SUB, font=UI).grid(row=1, column=0, sticky="w", pady=4)
         self.var_preset = tk.StringVar(value=cfg.get("preset") or "DeepSeek")
-        self.cb_preset = ttk.Combobox(wrap, textvariable=self.var_preset, width=26, state="readonly",
-                                      values=[p["name"] for p in ai_bridge.PRESETS])
-        self.cb_preset.grid(row=2, column=1, sticky="w", padx=(8, 6))
+        self.cb_preset = ttk.Combobox(p, textvariable=self.var_preset, width=26, state="readonly",
+                                      values=[q["name"] for q in ai_bridge.PRESETS])
+        self.cb_preset.grid(row=1, column=1, sticky="w", padx=(8, 6))
         self.cb_preset.bind("<<ComboboxSelected>>", self._on_preset)
 
-        tk.Label(wrap, text="接口地址", bg=BG, fg=SUB, font=UI).grid(row=3, column=0, sticky="w", pady=4)
+        tk.Label(p, text="接口地址", bg=BG, fg=SUB, font=UI).grid(row=2, column=0, sticky="w", pady=4)
         self.var_url = tk.StringVar(value=cfg.get("base_url") or "https://api.deepseek.com/v1")
-        ttk.Entry(wrap, textvariable=self.var_url, width=46).grid(row=3, column=1, columnspan=2, sticky="w", padx=(8, 0))
+        ttk.Entry(p, textvariable=self.var_url, width=46).grid(row=2, column=1, columnspan=2, sticky="w", padx=(8, 0))
 
-        tk.Label(wrap, text="模型", bg=BG, fg=SUB, font=UI).grid(row=4, column=0, sticky="w", pady=4)
-        preset_models = next((p["models"] for p in ai_bridge.PRESETS
-                              if p["name"] == self.var_preset.get()), [])
+        tk.Label(p, text="模型", bg=BG, fg=SUB, font=UI).grid(row=3, column=0, sticky="w", pady=4)
+        preset_models = next((q["models"] for q in ai_bridge.PRESETS
+                              if q["name"] == self.var_preset.get()), [])
         models = cfg.get("models") or preset_models
         self.var_model = tk.StringVar(value=cfg.get("model") or (models[0] if models else "deepseek-chat"))
-        self.cb_model = ttk.Combobox(wrap, textvariable=self.var_model, width=30, values=models)
-        self.cb_model.grid(row=4, column=1, sticky="w", padx=(8, 6))
-        ttk.Button(wrap, text="拉取模型列表", command=self.fetch_models).grid(row=4, column=2, sticky="w")
+        self.cb_model = ttk.Combobox(p, textvariable=self.var_model, width=30, values=models)
+        self.cb_model.grid(row=3, column=1, sticky="w", padx=(8, 6))
+        ttk.Button(p, text="拉取模型列表", command=self.fetch_models).grid(row=3, column=2, sticky="w")
 
-        tk.Label(wrap, text="API Key", bg=BG, fg=SUB, font=UI).grid(row=5, column=0, sticky="w", pady=4)
+        tk.Label(p, text="API Key", bg=BG, fg=SUB, font=UI).grid(row=4, column=0, sticky="w", pady=4)
         self.var_key = tk.StringVar(value=cfg.get("api_key") or "")
-        ttk.Entry(wrap, textvariable=self.var_key, width=46, show="*").grid(row=5, column=1, columnspan=2, sticky="w", padx=(8, 0))
+        ttk.Entry(p, textvariable=self.var_key, width=46, show="*").grid(row=4, column=1, columnspan=2, sticky="w", padx=(8, 0))
 
         self.var_state = tk.StringVar(value="未验证")
-        tk.Label(wrap, textvariable=self.var_state, bg=BG, fg=SUB,
-                  font=("Microsoft YaHei UI", 9), wraplength=420, justify="left"
-                  ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 4))
+        tk.Label(p, textvariable=self.var_state, bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 9), wraplength=520, justify="left"
+                 ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 4))
 
-        # ---- 主页快捷按钮（v1.34）----
-        self.ui_row = 7
-        qf = tk.LabelFrame(wrap, text=" 主页快捷按钮（可增删，点「保存」生效） ",
-                           bg=BG, fg=SUB, padx=10, pady=8)
-        qf.grid(row=self.ui_row, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+    # -------------------------------------------------- 页 2：主页快捷按钮
+    def _build_buttons_page(self) -> None:
+        p = self._new_page("buttons")
+        tk.Label(p, text="主页顶部「发送目标」行上的快捷按钮（可增删、排序、修改，点「保存」生效）。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
+                 ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         self._home_btns = [dict(b) for b in
-                           dk.load_home_buttons(APP_DIR / "配置" / "主页快捷按钮.json")]
-        self._qf = qf
-
-        lf = tk.Frame(qf, bg=BG)
-        lf.pack(fill="both", expand=True)
-        self.lb_home_btns = tk.Listbox(lf, height=min(len(self._home_btns) or 2, 6),
-                                       selectmode="single",
-                                       width=36, exportselection=False)
+                           dk.load_home_buttons(self.app_dir / "配置" / "主页快捷按钮.json")]
+        lf = tk.Frame(p, bg=BG)
+        lf.grid(row=1, column=0, columnspan=3, sticky="nsew")
+        p.grid_rowconfigure(1, weight=1)
+        p.grid_columnconfigure(0, weight=1)
+        self.lb_home_btns = tk.Listbox(lf, height=8, selectmode="single",
+                                       width=44, exportselection=False)
         self.lb_home_btns.pack(side="left", fill="both", expand=True)
+        self.lb_home_btns.bind("<<ListboxSelect>>", lambda _e: self._home_btn_on_select())
         self._render_home_btns()
 
-        bf = tk.Frame(qf, bg=BG)
+        bf = tk.Frame(lf, bg=BG)
         bf.pack(side="left", fill="y", padx=(8, 0))
         ttk.Button(bf, text="上移", command=self._home_btn_move_up).pack(pady=2)
+        ttk.Button(bf, text="下移", command=self._home_btn_move_down).pack(pady=2)
         ttk.Button(bf, text="删除", command=self._home_btn_del).pack(pady=2)
+        ttk.Button(bf, text="恢复默认", command=self._home_btn_reset).pack(pady=2)
 
-        ed = tk.Frame(lf, bg=BG)
-        ed.pack(fill="x", pady=(8, 0))
-        ttk.Label(ed, text="按钮名称", bg=BG).pack(side="left")
+        ed = tk.Frame(p, bg=BG)
+        ed.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        tk.Label(ed, text="按钮名称", bg=BG, fg=SUB, font=UI).pack(side="left")
         self.var_hb_label = tk.StringVar()
-        ttk.Entry(ed, textvariable=self.var_hb_label, width=10).pack(side="left", padx=(4, 10))
-        ttk.Label(ed, text="指令码(HEX)", bg=BG).pack(side="left")
+        ttk.Entry(ed, textvariable=self.var_hb_label, width=12).pack(side="left", padx=(4, 10))
+        tk.Label(ed, text="指令码(HEX)", bg=BG, fg=SUB, font=UI).pack(side="left")
         self.var_hb_code = tk.StringVar()
-        ttk.Entry(ed, textvariable=self.var_hb_code, width=6).pack(side="left", padx=(4, 10))
-        ttk.Label(ed, text="参数(HEX，可留空)", bg=BG).pack(side="left")
+        ttk.Entry(ed, textvariable=self.var_hb_code, width=7).pack(side="left", padx=(4, 10))
+        tk.Label(ed, text="参数(HEX，可留空)", bg=BG, fg=SUB, font=UI).pack(side="left")
         self.var_hb_params = tk.StringVar()
-        ttk.Entry(ed, textvariable=self.var_hb_params, width=10).pack(side="left", padx=(4, 10))
+        ttk.Entry(ed, textvariable=self.var_hb_params, width=14).pack(side="left", padx=(4, 10))
         ttk.Button(ed, text="添加", command=self._home_btn_add).pack(side="left", padx=(4, 0))
         ttk.Button(ed, text="修改选中", command=self._home_btn_edit).pack(side="left", padx=(8, 0))
-        ttk.Button(ed, text="恢复默认", command=self._home_btn_reset).pack(side="left", padx=(8, 0))
-        self.var_hb_hint = tk.StringVar(value="留空参数 = 用协议默认参数；指令码如 0x0A 写 0A")
-        tk.Label(ed, textvariable=self.var_hb_hint, bg=BG, fg=SUB,
-                 font=("Microsoft YaHei UI", 8)).grid(row=1, column=0, columnspan=3,
-                                                       sticky="w", pady=(4, 0))
 
-        self.ui_row += 1
-        upd = tk.LabelFrame(wrap, text=" 程序更新 ", bg=BG, fg=SUB, padx=10, pady=8)
-        upd.grid(row=self.ui_row, column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        self.btn_update_local = ttk.Button(upd, text="本地文件更新", command=self.update_local)
-        self.btn_update_local.pack(side="left")
-        self.btn_update_check = ttk.Button(upd, text="检测更新", command=self.check_update)
-        self.btn_update_check.pack(side="left", padx=(8, 0))
+        self.var_hb_hint = tk.StringVar(
+            value="留空参数 = 用协议默认参数；指令码如 0x0A 写 0A；点列表项会自动填进编辑框")
+        tk.Label(p, textvariable=self.var_hb_hint, bg=BG, fg=SUB, justify="left",
+                 font=("Microsoft YaHei UI", 8)).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    # -------------------------------------------------- 页 3：命令间隔
+    def _build_intervals_page(self) -> None:
+        p = self._new_page("intervals")
+        tk.Label(p, text="多条指令连续发送时：一条指令发完后，等「该指令的间隔」再发下一条。"
+                         "间隔为 0 表示紧接着发；默认间隔用于未单独配置的指令。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
+                 ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        tk.Label(p, text="默认间隔(ms)", bg=BG, fg=SUB, font=UI).grid(row=1, column=0, sticky="w", pady=4)
+        self.var_interval_default = tk.StringVar(
+            value=str(self._cmd_intervals.get("default", dk.DEFAULT_CMD_INTERVAL_MS)))
+        ttk.Entry(p, textvariable=self.var_interval_default, width=8).grid(row=1, column=1, sticky="w", padx=(8, 10))
+        tk.Label(p, text="（0~60000 毫秒）", bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
+                 ).grid(row=1, column=2, columnspan=2, sticky="w")
+
+        rows = tk.Frame(p, bg=BG)
+        rows.grid(row=2, column=0, columnspan=4, sticky="nsew", pady=(8, 0))
+        p.grid_rowconfigure(2, weight=1)
+        p.grid_columnconfigure(0, weight=1)
+        tk.Label(rows, text="指令（发完后等待）", bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(rows, text="间隔(ms)", bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8, "bold")).grid(row=0, column=1, sticky="w", padx=(12, 0))
+        self._cmd_vars = {}
+        for i, spec in enumerate(ep.COMMAND_LIST, start=1):
+            v = tk.StringVar(value=str(dk.cmd_interval_ms(self._cmd_intervals, spec.code)))
+            self._cmd_vars[spec.code] = v
+            tk.Label(rows, text=f"0x{spec.code:02X}  {spec.name}", bg=BG, fg=INK, font=UI,
+                     anchor="w").grid(row=i, column=0, sticky="w", pady=2)
+            ttk.Entry(rows, textvariable=v, width=8).grid(row=i, column=1, sticky="w", padx=(12, 0), pady=2)
+
+        btns = tk.Frame(p, bg=BG)
+        btns.grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Button(btns, text="恢复默认间隔", command=self._reset_intervals).pack(side="left")
+
+    # -------------------------------------------------- 页 4：程序更新
+    def _build_update_page(self) -> None:
+        p = self._new_page("update")
+        tk.Label(p, text="程序更新只替换程序文件，数据库 / 数据 / 日志 / 输出 / 配置原地保留。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
+                 ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        self.btn_update_local = ttk.Button(p, text="本地文件更新", command=self.update_local)
+        self.btn_update_local.grid(row=1, column=0, sticky="w")
+        self.btn_update_check = ttk.Button(p, text="检测更新", command=self.check_update)
+        self.btn_update_check.grid(row=1, column=1, sticky="w", padx=(8, 0))
         self.var_restart = tk.BooleanVar(value=True)
-        ttk.Checkbutton(upd, text="更新完成后自动重启", variable=self.var_restart
-                        ).pack(side="left", padx=(14, 0))
-        tk.Label(upd, text="仓库地址已内置", bg=BG, fg=SUB,
-                 font=("Microsoft YaHei UI", 8)).pack(side="right")
+        ttk.Checkbutton(p, text="更新完成后自动重启", variable=self.var_restart
+                        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        tk.Label(p, text="仓库地址已内置（GitHub Releases）", bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8)).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.var_update_status = tk.StringVar(value="")
-        tk.Label(wrap, textvariable=self.var_update_status, bg=BG, fg=SUB,
-                  font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
-                  ).grid(row=self.ui_row + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        tk.Label(p, textvariable=self.var_update_status, bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
+                 ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        btns = tk.Frame(wrap, bg=BG)
-        btns.grid(row=self.ui_row + 2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        self.btn_test = ttk.Button(btns, text="验证连接", command=self.test)
-        self.btn_test.pack(side="left")
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right")
-        ttk.Button(btns, text="保存", command=self.save).pack(side="right", padx=(0, 8))
-
-    # -------------------------------------------------- 主页快捷按钮编辑（v1.34）
+    # -------------------------------------------------- 主页快捷按钮编辑（v1.34 / v1.36 修复）
     def _render_home_btns(self) -> None:
         self.lb_home_btns.delete(0, "end")
         for b in self._home_btns:
-            self.lb_home_btns.insert("end",
-                                     f"  {b.get('label') or '?'}  →  0x{b.get('code', ''):02X}"
-                                     + (f"（参数 {b['params']}）" if b.get("params") else "（无参数）"))
+            try:
+                code = int(str(b.get("code", "")).replace("0x", ""), 16)
+                code_text = f"0x{code:02X}"
+            except ValueError:
+                code_text = f"0x{b.get('code', '?')}"
+            self.lb_home_btns.insert(
+                "end",
+                f"  {b.get('label') or '?'}  →  {code_text}"
+                + (f"（参数 {b['params']}）" if b.get("params") else "（无参数）"))
 
     def _home_btn_sel(self) -> int:
         sel = self.lb_home_btns.curselection()
         return sel[0] if sel else -1
+
+    def _home_btn_on_select(self) -> None:
+        i = self._home_btn_sel()
+        if i < 0:
+            return
+        b = self._home_btns[i]
+        self.var_hb_label.set(str(b.get("label", "")))
+        self.var_hb_code.set(str(b.get("code", "")))
+        self.var_hb_params.set(str(b.get("params", "")))
 
     def _home_btn_move_up(self) -> None:
         i = self._home_btn_sel()
@@ -4228,54 +4418,96 @@ class SettingsDialog(tk.Toplevel):
             self._render_home_btns()
             self.lb_home_btns.selection_set(i - 1)
 
+    def _home_btn_move_down(self) -> None:
+        i = self._home_btn_sel()
+        if 0 <= i < len(self._home_btns) - 1:
+            self._home_btns[i + 1], self._home_btns[i] = (self._home_btns[i],
+                                                           self._home_btns[i + 1])
+            self._render_home_btns()
+            self.lb_home_btns.selection_set(i + 1)
+
     def _home_btn_del(self) -> None:
         i = self._home_btn_sel()
         if i >= 0:
             self._home_btns.pop(i)
             self._render_home_btns()
 
-    def _home_btn_add(self) -> None:
+    def _form_home_btn(self) -> dict | None:
         label = self.var_hb_label.get().strip() or "按钮"
-        code = self.var_hb_code.get().strip().replace("0x", "").upper()
+        code = self.var_hb_code.get().strip().replace("0x", "").replace("0X", "").upper()
         try:
             int(code, 16)
         except ValueError:
             messagebox.showwarning("指令码有误", f"0x{code} 不是合法的十六进制指令码", parent=self)
-            return
+            return None
         params = self.var_hb_params.get().strip().replace(" ", "").replace(",", "")
         if params:
             try:
                 dk.parse_hex(params)
             except ValueError as exc:
                 messagebox.showwarning("参数有误", str(exc), parent=self)
-                return
-        self._home_btns.append({"label": label, "code": code, "params": params})
+                return None
+        return {"label": label, "code": code, "params": params}
+
+    def _home_btn_add(self) -> None:
+        item = self._form_home_btn()
+        if item is None:
+            return
+        self._home_btns.append(item)
         self._render_home_btns()
         self.lb_home_btns.selection_set(len(self._home_btns) - 1)
 
     def _home_btn_edit(self) -> None:
         i = self._home_btn_sel()
         if i < 0:
-            self.var_hb_hint.set("先在左边选中要改的按钮（再点「修改选中」会应用输入框内容）")
+            self.var_hb_hint.set("先在列表里选中要改的按钮，再点「修改选中」")
             return
-        b = self._home_btns[i]
-        self.var_hb_label.set(b.get("label", ""))
-        self.var_hb_code.set(b.get("code", ""))
-        self.var_hb_params.set(b.get("params", ""))
+        item = self._form_home_btn()
+        if item is None:
+            return
+        self._home_btns[i] = item
+        self._render_home_btns()
+        self.lb_home_btns.selection_set(i)
+        self.var_hb_hint.set("已修改选中项，点「保存」生效")
 
     def _home_btn_reset(self) -> None:
         self._home_btns = [dict(b) for b in dk.DEFAULT_HOME_BUTTONS]
         self._render_home_btns()
+        self.var_hb_hint.set("已恢复默认按钮，点「保存」生效")
 
-        self.update_idletasks()
-        x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
-        y = master.winfo_rooty() + 90
-        self.geometry(f"+{x}+{y}")
+    # -------------------------------------------------- 命令间隔页动作
+    def _collect_intervals(self) -> dict:
+        out: dict = {"default": dk.DEFAULT_CMD_INTERVAL_MS}
+        t = self.var_interval_default.get().strip()
+        try:
+            d = int(float(t or "0"))
+        except ValueError:
+            raise ValueError("默认间隔要填整数（毫秒）") from None
+        if not 0 <= d <= 60000:
+            raise ValueError("默认间隔要在 0~60000 毫秒之间")
+        out["default"] = d
+        for code, var in self._cmd_vars.items():
+            raw = var.get().strip()
+            if not raw:
+                continue
+            try:
+                ms = int(float(raw))
+            except ValueError:
+                raise ValueError(f"指令 0x{code:02X} 的间隔要填整数（毫秒）") from None
+            if not 0 <= ms <= 60000:
+                raise ValueError(f"指令 0x{code:02X} 的间隔要在 0~60000 毫秒之间")
+            out[code] = ms
+        return out
+
+    def _reset_intervals(self) -> None:
+        self.var_interval_default.set(str(dk.DEFAULT_CMD_INTERVAL_MS))
+        for code, var in self._cmd_vars.items():
+            var.set(str(dk.cmd_interval_ms(dk.DEFAULT_CMD_INTERVALS, code)))
 
     # ---------------------------------------------------------------- 动作
     def _on_preset(self, _event=None) -> None:
         name = self.var_preset.get()
-        preset = next((p for p in ai_bridge.PRESETS if p["name"] == name), None)
+        preset = next((q for q in ai_bridge.PRESETS if q["name"] == name), None)
         if not preset:
             return
         if preset["base_url"]:
@@ -4358,12 +4590,19 @@ class SettingsDialog(tk.Toplevel):
         if not cfg["base_url"] or not cfg["model"]:
             messagebox.showwarning("还差一点", "接口地址和模型都要填。", parent=self)
             return
+        try:
+            intv = self._collect_intervals()
+        except ValueError as exc:
+            messagebox.showwarning("命令间隔有误", str(exc), parent=self)
+            return
         ai_bridge.save_config(self.cfg_path, cfg)
         try:
-            dk.save_home_buttons(APP_DIR / "配置" / "主页快捷按钮.json", self._home_btns)
+            dk.save_home_buttons(self.app_dir / "配置" / "主页快捷按钮.json", self._home_btns)
+            dk.save_cmd_intervals(self.app_dir / "配置" / "命令间隔.json", intv)
+            self._cmd_intervals = intv
         except Exception as exc:                       # noqa: BLE001
-            messagebox.showwarning("快捷按钮保存失败", f"AI 设置已保存，但快捷按钮没存上：{exc}",
-                                  parent=self)
+            messagebox.showwarning("保存失败", f"AI 设置已保存，但快捷按钮/命令间隔没存上：{exc}",
+                                   parent=self)
         if self.on_saved:
             self.on_saved()
         self.destroy()

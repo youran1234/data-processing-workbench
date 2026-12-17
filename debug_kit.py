@@ -176,6 +176,100 @@ def save_display_cfg(path: Path, cfg: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
 
+
+# ---------------------------------------------------------------- 命令间隔（v1.36）
+# 默认间隔（毫秒）：一条指令发完后、下一条指令发出前等待的时间。
+DEFAULT_CMD_INTERVAL_MS = 150
+DEFAULT_CMD_INTERVALS: dict = {
+    "default": DEFAULT_CMD_INTERVAL_MS,
+    0x18: 300,   # 唤醒
+    0x0A: 600,   # 采集
+    0x0F: 600,   # 采集(加速)
+    0x2C: 350,   # 对时
+    0x31: 400,   # 设定时采集
+}
+
+
+def _int_nonneg(v, fallback: int) -> int:
+    try:
+        return max(0, int(float(v)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def load_cmd_intervals(path: Path) -> dict:
+    """读取 配置\\命令间隔.json → {"default": ms, 0x18: ms, ...}；缺项用默认值。"""
+    out = dict(DEFAULT_CMD_INTERVALS)
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for raw_k, raw_v in data.items():
+                    k = str(raw_k).strip().lower()
+                    if k in ("default", "默认", ""):
+                        out["default"] = _int_nonneg(raw_v, DEFAULT_CMD_INTERVAL_MS)
+                        continue
+                    ks = k.replace("0x", "")
+                    try:
+                        out[int(ks, 16)] = _int_nonneg(raw_v, DEFAULT_CMD_INTERVAL_MS)
+                    except ValueError:
+                        pass
+    except Exception:
+        pass
+    return out
+
+
+def save_cmd_intervals(path: Path, cfg: dict) -> None:
+    """把命令间隔配置写回 JSON（default 用 "default"，指令码用 "0xNN"）。"""
+    data = {"default": _int_nonneg((cfg or {}).get("default"), DEFAULT_CMD_INTERVAL_MS)}
+    for k, v in (cfg or {}).items():
+        if isinstance(k, int):
+            data[f"0x{k:02X}"] = _int_nonneg(v, DEFAULT_CMD_INTERVAL_MS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def cmd_interval_ms(cfg: dict | None, code: int | None) -> int:
+    """取某条指令「发完后到下一条前」的等待毫秒数；未单独配置则回退默认值。"""
+    cfg = cfg or {}
+    default = _int_nonneg(cfg.get("default"), DEFAULT_CMD_INTERVAL_MS)
+    if code is None:
+        return default
+    try:
+        c = int(code)
+    except (TypeError, ValueError):
+        return default
+    return _int_nonneg(cfg.get(c), default)
+
+
+def split_command_frames(data: bytes, tail: bytes | None = None) -> list[bytes]:
+    """把一次要发送的字节流按协议帧尾切成若干条指令帧；切不出 2 帧以上就原样返回。
+
+    只用于「一次粘贴/多条拼接」的下发帧；单帧程序发出的字节流（如定时设置先发
+    0x2C 再发 0x31）由调用方逐帧调用，不受影响。
+    """
+    data = bytes(data)
+    if tail is None:
+        tail = bytes.fromhex("00 0B 00 00 03")
+    frames: list[bytes] = []
+    start = 0
+    pos = data.find(tail, start)
+    while pos >= 0:
+        end = pos + len(tail)
+        chunk = data[start:end]
+        if len(chunk) >= 20:
+            frames.append(chunk)
+            start = end
+            pos = data.find(tail, start)
+        else:
+            pos = data.find(tail, end)
+    if start < len(data):
+        frames.append(data[start:])
+    if len(frames) >= 2 and all(len(f) >= 20 for f in frames):
+        return frames
+    return [data]
+
+
 # ---------------------------------------------------------------- 变量替换
 _VAR = re.compile(r"\$\{(\w+)\}")
 
