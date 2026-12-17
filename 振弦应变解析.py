@@ -41,6 +41,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import e22_proto as ep
 from openpyxl import Workbook
 from openpyxl.chart import Reference, ScatterChart, Series
 from openpyxl.chart.shapes import GraphicalProperties
@@ -299,6 +300,58 @@ def parse_records(stream: list[int]) -> tuple[list[dict], int]:
     return records, used_until
 
 
+def parse_records36(stream: list[int] | bytes) -> tuple[list[dict], int]:
+    """解析 0x36 存储镜像：40 字节记录 = 8B 时间戳 + 16B 频率块 + 16B 温度块。
+
+    旧 155 数据块（0x31）是「频率 + 温度 + 时间戳」；0x36 是设备存储区镜像，
+    顺序与 0x31 回传 payload 一致，不能直接套用 parse_records。
+    """
+    data = bytes(stream)
+    items = ep.parse_storage36(data)
+    records: list[dict] = []
+    stats = {"freq_filler": 0, "temp_filler": 0, "all_filler": 0,
+             "skipped": 0, "resync": 0, "junk": 0}
+    for item in items:
+        flag = item.get("flag") or ""
+        if flag in stats:
+            stats[flag] += 1
+        f = [np.nan if v is None else v for v in item["f"]]
+        t = [np.nan if v is None else v for v in item["t"]]
+        records.append({
+            "ts": item["ts"], "ms": item["ms"], "dow": item["dow"],
+            "Freq_CH1": f[0], "Freq_CH2": f[1], "Freq_CH3": f[2], "Freq_CH4": f[3],
+            "Temp_CH1": t[0], "Temp_CH2": t[1], "Temp_CH3": t[2], "Temp_CH4": t[3],
+            "Flag": flag,
+        })
+    used_until = max((x.get("offset", 0) + RECORD_SIZE for x in items), default=0)
+    parse_records36.stats = stats
+    return records, used_until
+
+
+def build_stream36(blocks: list[list[int]]) -> list[int]:
+    """按帧头里的 24 位地址把 0x36 的 128 字节镜像块拼回存储区。"""
+    chunks: list[tuple[int, bytes]] = []
+    for blk in blocks:
+        if len(blk) == BLOCK_SIZE and blk[18] == 0x36:
+            addr = int.from_bytes(bytes(blk[19:22]), "big")
+            chunks.append((addr, bytes(blk[HEADER_LEN:HEADER_LEN + 128])))
+    if not chunks:
+        return []
+    chunks.sort(key=lambda x: x[0])
+    lo = chunks[0][0]
+    hi = chunks[-1][0] + 128
+    if hi - lo > 4 * 1024 * 1024:
+        # 地址跨度异常大时不做整段补洞，仍按地址顺序拼接有效块
+        stream: list[int] = []
+        for _, data in chunks:
+            stream.extend(data)
+        return stream
+    buf = bytearray([0xFF]) * (hi - lo)
+    for addr, data in chunks:
+        buf[addr - lo:addr - lo + 128] = data
+    return list(buf)
+
+
 def validate(df: pd.DataFrame) -> dict:
     weekday_ok = all(t.weekday() + 1 == w for t, w in zip(df["ts"], df["dow"]))
     monotonic = bool((df["ts"].diff().dropna() >= pd.Timedelta(0)).all())
@@ -391,10 +444,18 @@ def parse_source(path: Path, shift_hours: float = 0.0) -> tuple[pd.DataFrame, di
     if not blocks:
         raise ValueError(f"{path} 中未找到合法的数据块（155 字节块或单记录帧）")
     controls = [f for f in frames if not is_data_block(f)]
-    stream = build_stream(blocks)
-    first_freq = next((i for i in range(len(stream) - 5)
-                       if stream[i:i + 6] == FREQ_MARKER), 0)
-    records, used_until = parse_records(stream)
+    is_storage36 = any(len(b) == BLOCK_SIZE and b[18] == 0x36 for b in blocks)
+    if is_storage36:
+        stream = build_stream36(blocks)
+        records, used_until = parse_records36(stream)
+        first_freq = 0
+        filler_stats = getattr(parse_records36, "stats", {})
+    else:
+        stream = build_stream(blocks)
+        first_freq = next((i for i in range(len(stream) - 5)
+                           if stream[i:i + 6] == FREQ_MARKER), 0)
+        records, used_until = parse_records(stream)
+        filler_stats = getattr(parse_records, "stats", {})
     if not records:
         raise ValueError(f"{path} 中未解析到有效记录")
     df = build_dataframe(records)
@@ -427,7 +488,7 @@ def parse_source(path: Path, shift_hours: float = 0.0) -> tuple[pd.DataFrame, di
         "tail": len(stream) - used_until,
         "checks": checks,
         "zero_records": int((df["Note"] != "").sum()),
-        "filler": getattr(parse_records, "stats", {}),
+        "filler": filler_stats,
         "max_gap": max_gap,
         "max_gap_text": gap_text,
         "shift_hours": shift_hours,

@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.31 · 2026-12-16"
+APP_VERSION = "v1.33 · 2026-12-17"
 
 import pandas as pd  # noqa: E402
 
@@ -52,6 +52,22 @@ EVENT_LOG = eventlog.init(APP_DIR / "事件日志", app_name=APP_NAME, version=A
 
 CH_COLORS = {"CH1": "#1F4E78", "CH2": "#C00000", "CH3": "#548235", "CH4": "#BF8F00"}
 CH_TEMP = "#A9C6A2"
+GENERIC_COLORS = ["#1F4E78", "#C00000", "#548235", "#BF8F00",
+                  "#7C3AED", "#0E7490", "#B45309", "#BE185D"]
+TYPE_VALUE_FIELDS = {
+    0x01: [],
+    0x02: ["风压(Pa)"],
+    0x03: ["风速(m/s)", "风向(°)"],
+    0x04: [],
+    0x05: ["X", "Y", "Z"],
+    0x06: ["激光(m)"],
+    0x07: ["距离(mm)"],
+    0x08: [],
+    0x09: [],
+    0x0A: ["风向(°)", "风速(m/s)"],
+    0x0B: ["温度1(℃)", "温度2(℃)", "温度3(℃)"],
+    0x0C: ["滚转X(°)", "俯仰Y(°)", "航向Z(°)"],
+}
 MIN_FREQ = vz.MIN_FREQ
 GAP_S = 300
 WINDOWS = [("5 分钟", 5), ("30 分钟", 30), ("1 小时", 60), ("3 小时", 180),
@@ -82,6 +98,18 @@ def pick_step(span_s: float) -> int:
     return 43200
 
 
+def series_unit(label: str) -> str:
+    """从字段名末尾的括号里取单位，如 '风速(m/s)' → 'm/s'。"""
+    s = str(label or "")
+    if s.endswith(")") and "(" in s:
+        return s[s.rfind("(") + 1:-1].strip()
+    return ""
+
+
+def _series_noise_key(key: str) -> bool:
+    return key in ("类型", "时间") or any(w in key for w in ("原始", "字节序", "校验", "错误"))
+
+
 class App(tk.Tk):
     def __init__(self, demo: str | None = None):
         super().__init__()
@@ -107,10 +135,9 @@ class App(tk.Tk):
 
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", padx=14, pady=(8, 0))
-        tk.Label(bar, text="AI 接口地址 / 模型 / Key 在右上角设置", bg=BG, fg=SUB,
+        tk.Label(bar, text="AI 接口与程序更新在右上角设置", bg=BG, fg=SUB,
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
         ttk.Button(bar, text="⚙ 设置", command=self.open_settings).pack(side="right")
-        ttk.Button(bar, text="⬆ 升级", command=self.open_upgrade).pack(side="right", padx=(0, 6))
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=10, pady=(6, 4))
@@ -247,17 +274,19 @@ class App(tk.Tk):
             pass
 
     def open_settings(self) -> None:
-        SettingsDialog(self, APP_DIR / "ai_config.json", on_saved=self._settings_saved)
+        SettingsDialog(self, APP_DIR / "ai_config.json",
+                       on_saved=self._settings_saved, app_dir=APP_DIR)
 
     def open_upgrade(self) -> None:
-        UpgradeDialog(self, APP_DIR)
+        """兼容旧调用：升级入口已并入设置窗口。"""
+        self.open_settings()
 
     def _settings_saved(self) -> None:
         try:
             self.tab_ai.reload_cfg()
         except Exception:
             pass
-        self.say("AI 接口设置已保存")
+        self.say("设置已保存")
 
     def say(self, text: str) -> None:
         if hasattr(self, "var_foot"):
@@ -278,7 +307,9 @@ class MonitorTab(ttk.Frame):
         self.var_baud = tk.StringVar(value="38400")
         self.var_win = tk.StringVar(value="30 分钟")
         self.var_dev = tk.StringVar(value="")
-        self.var_ch = {c: tk.BooleanVar(value=True) for c in CH_COLORS}
+        self.var_series: dict[str, tk.BooleanVar] = {}
+        self._series_defs: list[dict] = []
+        self._series_sig = None
         self.var_state = tk.StringVar(value="未开始")
         self.var_meta = tk.StringVar(value="")
 
@@ -298,18 +329,16 @@ class MonitorTab(ttk.Frame):
         ttk.Entry(bar, textvariable=self.var_baud, width=8).pack(side="left")
 
         lab("窗口").pack(side="left", padx=(10, 4))
-        ttk.Combobox(bar, textvariable=self.var_win, values=[w[0] for w in WINDOWS],
-                     width=9, state="readonly").pack(side="left")
+        self.cb_win = ttk.Combobox(bar, textvariable=self.var_win,
+                                   values=[w[0] for w in WINDOWS],
+                                   width=9, state="readonly")
+        self.cb_win.pack(side="left")
+        self.cb_win.bind("<<ComboboxSelected>>", lambda _e: self._on_view_changed())
 
         lab("设备").pack(side="left", padx=(10, 4))
         self.cb_dev = ttk.Combobox(bar, textvariable=self.var_dev, width=13, state="readonly")
         self.cb_dev.pack(side="left")
-
-        lab("通道").pack(side="left", padx=(10, 2))
-        for c, col in CH_COLORS.items():
-            tk.Checkbutton(bar, text=c, variable=self.var_ch[c], bg=CARD, fg=col,
-                           activebackground=CARD, selectcolor=CARD,
-                           font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=2)
+        self.cb_dev.bind("<<ComboboxSelected>>", lambda _e: self._on_view_changed())
 
         self.var_db = tk.BooleanVar(value=True)
         tk.Checkbutton(bar, text="写入数据库", variable=self.var_db, bg=CARD, fg="#1F4E78",
@@ -325,6 +354,9 @@ class MonitorTab(ttk.Frame):
         self.dot.pack(side="right", padx=(0, 4))
         tk.Label(bar, textvariable=self.var_state, bg=CARD, fg=SUB, font=UI
                  ).pack(side="right", padx=(0, 6))
+
+        self.series_frame = tk.Frame(self, bg=CARD)
+        self.series_frame.pack(fill="x", pady=(0, 8))
 
         self._build_kpi()
 
@@ -527,13 +559,24 @@ class MonitorTab(ttk.Frame):
         self.kpi_sub["frame"].set(
             f"坏 {rec.bad}　重同步 {rec.resync_bytes} 字节　收 {rec.bytes_in:,} 字节")
 
-        strain_like = any(any(v is not None for v in (r.get("f") or [])) for r in rows)
+        last_code = rows[-1].get("type_code")
+        strain_like = last_code in ep.STRAIN_TYPES or any(
+            any(v is not None for v in (r.get("f") or [])) for r in rows)
         if not strain_like:
-            self.kpi_title["chan"].configure(text="传感器读数")
+            self.kpi_title["chan"].configure(text="曲线参数（窗口首→末）")
             vals = last.get("values") or {}
+            defs = [d for d in getattr(self, "_series_defs", [])
+                    if d.get("field") == "values"]
+            chosen = [d for d in defs
+                      if self.var_series.get(d["id"]) is None
+                      or self.var_series[d["id"]].get()]
+            keys = [d["key"] for d in (chosen or defs)]
+            if not keys:
+                keys = [k for k in vals if not _series_noise_key(k)]
             items = []
-            for k, v in vals.items():
-                if v is None or k in ("时间",):
+            for k in keys[:3]:
+                v = vals.get(k)
+                if v is None:
                     continue
                 items.append(f"{k} {v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool)
                              else f"{k} {v}")
@@ -656,6 +699,7 @@ class MonitorTab(ttk.Frame):
                  font=("Consolas", 10, "bold"), width=5, anchor="w").pack(side="left")
         tk.Label(crow, text="类型", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(8, 4))
         self.var_sensor_type = tk.StringVar(value="自动识别")
+        self.var_broadcast = tk.BooleanVar(value=False)
         self.cb_sensor = ttk.Combobox(crow, textvariable=self.var_sensor_type,
                                       values=ep.sensor_choices(), width=12, state="readonly")
         self.cb_sensor.pack(side="left")
@@ -692,6 +736,10 @@ class MonitorTab(ttk.Frame):
         tk.Button(cmdrow, text="发送指令", command=self.send_command, width=9,
                   bg="#1F4E78", fg="white", relief="flat",
                   font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(8, 10))
+        tk.Checkbutton(cmdrow, text="广播", variable=self.var_broadcast,
+                       bg=CARD, fg="#B45309", activebackground=CARD,
+                       selectcolor=CARD,
+                       command=self._home_broadcast_changed).pack(side="left", padx=(0, 8))
         self.var_home_cmd_hint = tk.StringVar(value="")
         tk.Label(box, textvariable=self.var_home_cmd_hint, bg=CARD, fg=SUB,
                  font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
@@ -815,10 +863,9 @@ class MonitorTab(ttk.Frame):
 
     def _on_serial_io(self, direction: str, data: bytes) -> None:
         """串口线程回调：把收发字节格式化后丢回界面线程（并触发自动应答）。"""
-        shown = data[:64]
-        text = " ".join(f"{b:02X}" for b in shown)
-        if len(data) > 64:
-            text += f" … 共 {len(data)} 字节"
+        # 0x36 区间读（155 字节）等数据块必须完整落盘，否则事后无法从日志解析；
+        # 界面只显示最近 2000 行，完整 HEX 行不会无限占用控件。
+        text = " ".join(f"{b:02X}" for b in data)
         self.after(0, lambda: self.log(direction, text))
         if direction == "RX" and self.rules:
             self.after(0, lambda: self._feed_auto(data))
@@ -1040,25 +1087,31 @@ class MonitorTab(ttk.Frame):
 
     def send_wake(self) -> None:
         """唤醒：按协议注册表组帧（支持任意传感器类型）。"""
+        bc = self.var_broadcast.get()
         try:
-            frame = ep.wake(self.module_bytes(), self.board_bytes(), self._chosen_sensor_type())
+            frame = ep.wake(self.module_bytes(), self.board_bytes(),
+                            self._chosen_sensor_type(), broadcast=bc)
         except ValueError as exc:
             messagebox.showwarning("设备编码/通讯号有误", str(exc))
             return
         self.var_send.set(" ".join(f"{b:02X}" for b in frame))
-        self.log("info", f"唤醒帧（设备 {self.var_name.get() or '?'}，{len(frame)} 字节）：{self.var_send.get()}")
+        self.log("info", f"唤醒帧（{'广播' if bc else '设备 ' + (self.var_name.get() or '?')}，"
+                         f"{len(frame)} 字节）：{self.var_send.get()}")
         self.send_now(frame)
 
     def send_sample(self) -> None:
         """采集数据：按协议注册表的默认参数组帧。"""
+        bc = self.var_broadcast.get()
         try:
             frame = ep.build_command(self.module_bytes(), self.board_bytes(),
-                                     0x0A, None, sensor_type=self._chosen_sensor_type())
+                                     0x0A, None, sensor_type=self._chosen_sensor_type(),
+                                     broadcast=bc)
         except ValueError as exc:
             messagebox.showwarning("设备编码/通讯号有误", str(exc))
             return
         self.var_send.set(" ".join(f"{b:02X}" for b in frame))
-        self.log("info", f"采集帧（设备 {self.var_name.get() or '?'}，{len(frame)} 字节）：{self.var_send.get()}")
+        self.log("info", f"采集帧（{'广播' if bc else '设备 ' + (self.var_name.get() or '?')}，"
+                         f"{len(frame)} 字节）：{self.var_send.get()}")
         self.send_now(frame)
 
     def open_timer(self) -> None:
@@ -1100,7 +1153,7 @@ class MonitorTab(ttk.Frame):
         if not hasattr(self, "cb_home_cmd"):
             return
         code = self._home_sensor_code()
-        specs = ep.commands_for(code)
+        specs = ep.commands_for(code, broadcast=self.var_broadcast.get())
         labels = [s.label() for s in specs]
         self.cb_home_cmd.configure(values=labels)
         cur = ep.command_code_of_label(self.var_home_cmd.get())
@@ -1111,6 +1164,10 @@ class MonitorTab(ttk.Frame):
             params = ep.default_params_for(pick.code)
             self.var_home_param.set(" ".join(f"{b:02X}" for b in params) if params else "")
             self._home_cmd_hint()
+
+    def _home_broadcast_changed(self) -> None:
+        self._home_refresh_cmd()
+        self._home_cmd_hint()
 
     def _home_cmd_picked(self) -> None:
         code = ep.command_code_of_label(self.var_home_cmd.get())
@@ -1134,6 +1191,9 @@ class MonitorTab(ttk.Frame):
         self.var_home_cmd_hint.set(
             f"0x{code:02X} {ep.command(code).name if ep.command(code) else ''} → "
             f"{ep.describe_params(code, params, sensor_type=self._home_sensor_code())}")
+        if self.var_broadcast.get():
+            self.var_home_cmd_hint.set(
+                "广播（ID=FFFFFFFFFFFFFF，RFM=FFFFCH）　" + self.var_home_cmd_hint.get())
 
     def send_command(self) -> None:
         """按主页选中的指令 + 参数编辑框组帧并直接发送。"""
@@ -1154,13 +1214,14 @@ class MonitorTab(ttk.Frame):
             return
         try:
             frame = ep.build_command(self.module_bytes(), self.board_bytes(st), code, params,
-                                     sensor_type=st)
+                                     sensor_type=st, broadcast=self.var_broadcast.get())
         except ValueError as exc:
             messagebox.showwarning("设备编码/通讯号有误", str(exc))
             return
         self.var_send.set(" ".join(f"{b:02X}" for b in frame))
         self.log("info", f"指令 {ep.command_label(code)}："
-                         f"{ep.describe_params(code, params, sensor_type=st)}")
+                         f"{ep.describe_params(code, params, sensor_type=st)}"
+                         f"{'（广播）' if self.var_broadcast.get() else ''}")
         self.send_now(frame)
 
     # ---------- 串口
@@ -1437,6 +1498,7 @@ class MonitorTab(ttk.Frame):
                 self.dot.configure(fg="#DC2626")
                 self.log("info", f"采集线程已退出：{reason}")
                 self.app.say("串口已断开，按钮已复位")
+            self._refresh_series_controls()
             self.redraw()
             self.update_meta()
             self._update_kpi()
@@ -1549,6 +1611,231 @@ class MonitorTab(ttk.Frame):
         self._hover = (ev.x, ev.y)
         self.redraw()
 
+    # ---------- 曲线参数（v1.32：按设备类型动态勾选）
+    def _on_view_changed(self) -> None:
+        self._refresh_series_controls()
+        self.redraw()
+        self._update_kpi()
+
+    def _series_defs_for(self, rows: list[dict], type_code: int | None = None) -> list[dict]:
+        code = type_code
+        if code is None and rows:
+            code = rows[-1].get("type_code")
+        if code is None:
+            try:
+                code = self._home_sensor_code()
+            except Exception:                       # noqa: BLE001
+                code = None
+        strain = code in ep.STRAIN_TYPES or any(
+            any(v is not None for v in (r.get("f") or [])) for r in rows)
+        if strain:
+            defs = []
+            has_f = [any(len(r.get("f") or []) > i and r["f"][i] is not None
+                         for r in rows) for i in range(4)]
+            has_t = [any(len(r.get("t") or []) > i and r["t"][i] is not None
+                         for r in rows) for i in range(4)]
+            for i, (ch, col) in enumerate(CH_COLORS.items()):
+                if has_f[i]:
+                    defs.append({"id": f"f{i}", "label": f"频率 {ch}", "legend": ch,
+                                 "unit": "计数", "color": col, "field": "f",
+                                 "index": i, "width": 2, "dash": None})
+            for i, (ch, col) in enumerate(CH_COLORS.items()):
+                if has_t[i]:
+                    defs.append({"id": f"t{i}", "label": f"温度 CH{i + 1}",
+                                 "legend": f"T{i + 1}", "unit": "℃", "color": col,
+                                 "field": "t", "index": i, "width": 1,
+                                 "dash": (4, 2)})
+            if not defs:
+                for i, (ch, col) in enumerate(CH_COLORS.items()):
+                    defs.append({"id": f"f{i}", "label": f"频率 {ch}", "legend": ch,
+                                 "unit": "计数", "color": col, "field": "f",
+                                 "index": i, "width": 2, "dash": None})
+                for i, (ch, col) in enumerate(CH_COLORS.items()):
+                    defs.append({"id": f"t{i}", "label": f"温度 CH{i + 1}",
+                                 "legend": f"T{i + 1}", "unit": "℃", "color": col,
+                                 "field": "t", "index": i, "width": 1,
+                                 "dash": (4, 2)})
+            return defs
+        keys: list[str] = []
+        for r in rows:
+            for k, v in (r.get("values") or {}).items():
+                if (isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and not _series_noise_key(k) and k not in keys):
+                    keys.append(k)
+        if not keys:
+            keys = list(TYPE_VALUE_FIELDS.get(code if code is not None else -1, []))
+        defs = []
+        for i, k in enumerate(keys[:8]):
+            defs.append({"id": f"v:{k}", "label": k, "legend": k,
+                         "unit": series_unit(k),
+                         "color": GENERIC_COLORS[i % len(GENERIC_COLORS)],
+                         "field": "values", "key": k, "width": 2, "dash": None})
+        return defs
+
+    def _refresh_series_controls(self) -> None:
+        if not hasattr(self, "series_frame"):
+            return
+        rows = self.rows() if self.rec else []
+        defs = self._series_defs_for(rows)
+        sig = tuple((d["id"], d["label"], d["color"], d["field"],
+                     d.get("index"), d.get("key"), d.get("dash"), d.get("unit"))
+                    for d in defs)
+        if sig == getattr(self, "_series_sig", None):
+            return
+        old = {k: v.get() for k, v in getattr(self, "var_series", {}).items()}
+        self._series_defs = defs
+        self._series_sig = sig
+        for w in self.series_frame.winfo_children():
+            w.destroy()
+        tk.Label(self.series_frame, text="曲线参数", bg=CARD, fg="#1E3A8A",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(
+                     side="left", padx=(14, 8), pady=6)
+        self.var_series = {}
+        if not defs:
+            tk.Label(self.series_frame, text="收到数据后按设备类型列出可勾选的参数",
+                     bg=CARD, fg=SUB, font=UI).pack(side="left", pady=6)
+            return
+        for d in defs:
+            var = tk.BooleanVar(value=old.get(d["id"], True))
+            self.var_series[d["id"]] = var
+            tk.Checkbutton(self.series_frame, text=d["label"], variable=var,
+                           bg=CARD, fg=d["color"], activebackground=CARD,
+                           activeforeground=d["color"], selectcolor=CARD,
+                           font=("Microsoft YaHei UI", 9, "bold"),
+                           command=self.redraw).pack(side="left", padx=(0, 8), pady=6)
+
+    def _selected_series(self) -> list[dict]:
+        out = []
+        for d in getattr(self, "_series_defs", []):
+            var = getattr(self, "var_series", {}).get(d["id"])
+            if var is None or var.get():
+                out.append(d)
+        return out
+
+    @staticmethod
+    def _series_value(d: dict, r: dict):
+        if d["field"] == "f":
+            arr = r.get("f") or []
+            return arr[d["index"]] if len(arr) > d["index"] else None
+        if d["field"] == "t":
+            arr = r.get("t") or []
+            return arr[d["index"]] if len(arr) > d["index"] else None
+        return (r.get("values") or {}).get(d["key"])
+
+    @staticmethod
+    def _fmt_series(d: dict, v) -> str:
+        if v is None:
+            return "—"
+        if d["field"] == "f":
+            return f"{v:,.0f}"
+        if d["field"] == "t":
+            return f"{v:g}"
+        if isinstance(v, bool):
+            return str(v)
+        if isinstance(v, (int, float)):
+            return f"{v:g}"
+        return str(v)
+
+    def _draw_segments(self, c, pts, color: str, width: int, dash) -> None:
+        opts = {"fill": color, "width": width, "smooth": False}
+        if dash:
+            opts["dash"] = dash
+        seg = []
+        for p in pts + [None]:
+            if p is None:
+                if len(seg) > 1:
+                    c.create_line(*[q for xy in seg for q in xy], **opts)
+                elif len(seg) == 1:
+                    sx, sy = seg[0]
+                    c.create_oval(sx - 2, sy - 2, sx + 2, sy + 2, fill=color, outline="")
+                seg = []
+            else:
+                seg.append(p)
+
+    def _plot_series(self, c, rows, d: dict, ymap, px) -> None:
+        pts, prev = [], None
+        for r in rows:
+            v = self._series_value(d, r)
+            if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+                prev = None
+                continue
+            if d["field"] == "f" and v < MIN_FREQ:
+                prev = None
+                continue
+            if prev is not None and (r["ts"] - prev).total_seconds() > GAP_S:
+                pts.append(None)
+            pts.append((px(r["ts"]), ymap(float(v))))
+            prev = r["ts"]
+        self._draw_segments(c, pts, d["color"], d.get("width", 2), d.get("dash"))
+
+    def _draw_time_axis(self, c, rows, px, span, x0, x1, y0, y1, h) -> None:
+        step = pick_step(span)
+        fmt = "%H:%M:%S" if span <= 3600 else "%H:%M"
+        t, ticks = rows[0]["ts"], []
+        while t <= rows[-1]["ts"] and len(ticks) < 12:
+            ticks.append(t)
+            t += dt.timedelta(seconds=step)
+        for t in ticks:
+            x = px(t)
+            c.create_line(x, y0, x, y1, fill="#F3F4F6")
+            c.create_text(x, y1 + 14, text=t.strftime(fmt), fill=SUB,
+                          font=("Microsoft YaHei UI", 8))
+        c.create_text((x0 + x1) / 2, h - 12, text="时间", fill=SUB,
+                      font=("Microsoft YaHei UI", 9))
+
+    def _hover_series(self, c, rows, sel, px, ymaps, x0, x1, y0, y1) -> None:
+        hov = self._hover
+        if not (hov and x0 <= hov[0] <= x1) or not rows:
+            return
+        frac = (hov[0] - x0) / max(x1 - x0, 1)
+        idx = min(len(rows) - 1, max(0, round(frac * (len(rows) - 1))))
+        r = rows[idx]
+        x = px(r["ts"])
+        c.create_line(x, y0, x, y1, fill="#9CA3AF", dash=(4, 3))
+        lines = [f"{r['ts']:%m-%d %H:%M:%S}  {r.get('dev', '')}"]
+        if r.get("type_name") and not any(d["field"] == "f" for d in sel):
+            lines[0] += f"  {r.get('type_name')}"
+        for d in sel:
+            v = self._series_value(d, r)
+            if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            if d["field"] == "f" and v < MIN_FREQ:
+                continue
+            y = ymaps[d["id"]](float(v))
+            c.create_oval(x - 4, y - 4, x + 4, y + 4, outline=d["color"], width=2, fill=CARD)
+            if d["field"] in ("f", "t"):
+                unit = f" {d['unit']}" if d.get("unit") else ""
+                lines.append(f"{d['label']}   {self._fmt_series(d, v)}{unit}")
+            else:
+                lines.append(f"{d['label']}   {self._fmt_series(d, v)}")
+        if len(lines) == 1:
+            lines.append("（所选参数在该点没有数值）")
+        from tkinter import font as tkfont
+        fnt = tkfont.Font(family="Microsoft YaHei UI", size=8, weight="bold")
+        tw = max(fnt.measure(t) for t in lines) + 24
+        th = 20 * len(lines) + 14
+        bx = x + 12 if x + 12 + tw < x1 else x - 12 - tw
+        by = y0 + 10
+        c.create_rectangle(bx, by, bx + tw, by + th, fill="#FFFFFF", outline="#D1D5DB")
+        for i, text in enumerate(lines):
+            c.create_text(bx + 12, by + 12 + i * 20, text=text, anchor="w", fill=INK,
+                          font=("Microsoft YaHei UI", 8, "bold" if i == 0 else "normal"))
+
+    @staticmethod
+    def _axis_title(sel, axis: int, unit: str) -> str:
+        ds = [d for d in sel if d.get("axis", 0) == axis]
+        if not ds:
+            return ""
+        if len(ds) == 1:
+            return ds[0]["label"]
+        if unit == "℃":
+            return "温度（℃）"
+        if unit == "°":
+            return "角度（°）"
+        if unit:
+            return unit
+        return " / ".join(d["label"] for d in ds)
+
     # ---------- 画图
     def redraw(self) -> None:
         c, w, h = self.canvas, self.canvas.winfo_width(), self.canvas.winfo_height()
@@ -1556,24 +1843,43 @@ class MonitorTab(ttk.Frame):
         if w < 240 or h < 160:
             return
         rows = self.rows()
-        L, R, T, B = 74, 78, 52, 46
-        x0, x1, y0, y1 = L, w - R, T, h - B
         if not rows:
             c.create_text(w / 2, h / 2, text="还没有数据 —— 点右上角「开始采集」",
                           fill=SUB, font=("Microsoft YaHei UI", 12))
             return
-
-        has_strain = any(any(v is not None for v in (r.get("f") or [])) for r in rows)
-        if not has_strain:
-            self._redraw_generic(rows)
+        self._refresh_series_controls()
+        sel = self._selected_series()
+        if not sel:
+            c.create_text(w / 2, h / 2,
+                          text="在上方「曲线参数」里勾选要显示的参数",
+                          fill=SUB, font=("Microsoft YaHei UI", 12))
+            return
+        code = rows[-1].get("type_code")
+        strain_like = code in ep.STRAIN_TYPES or any(
+            any(v is not None for v in (r.get("f") or [])) for r in rows)
+        if not strain_like:
+            self._redraw_generic(rows, sel)
+            return
+        fsel = [d for d in sel if d["field"] == "f"]
+        tsel = [d for d in sel if d["field"] == "t"]
+        if not fsel and not tsel:
+            c.create_text(w / 2, h / 2, text="勾选的参数不适用于当前设备",
+                          fill=SUB, font=("Microsoft YaHei UI", 12))
             return
 
+        fv = [v for d in fsel for r in rows for v in [self._series_value(d, r)]
+              if isinstance(v, (int, float)) and not isinstance(v, bool)
+              and v >= MIN_FREQ] or [0, 1]
+        tv = [v for d in tsel for r in rows for v in [self._series_value(d, r)]
+              if isinstance(v, (int, float)) and not isinstance(v, bool)] or [0, 1]
+        flo, fhi, fstep = nice_axis(min(fv), max(fv))
+        tlo, thi, tstep = nice_axis(min(tv), max(tv), pad=0.15, ticks=4)
+        L, T, B = 74, 52, 46
+        has_right = bool(fsel and tsel)
+        R = 78 if has_right else 30
+        x0, x1, y0, y1 = L, w - R, T, h - B
         t0, t1 = rows[0]["ts"], rows[-1]["ts"]
         span = max((t1 - t0).total_seconds(), 1.0)
-        fv = [v for r in rows for v in r["f"] if v is not None and v >= MIN_FREQ] or [0, 1]
-        tv = [v for r in rows for v in r["t"] if v is not None]
-        flo, fhi, fstep = nice_axis(min(fv), max(fv))
-        tlo, thi, tstep = nice_axis(min(tv) if tv else 0, max(tv) if tv else 1, pad=0.15, ticks=4)
 
         def px(ts):
             return x0 + (ts - t0).total_seconds() / span * (x1 - x0)
@@ -1584,224 +1890,156 @@ class MonitorTab(ttk.Frame):
         def pyt(v):
             return y1 - (v - tlo) / (thi - tlo) * (y1 - y0)
 
-        fdec = 0 if fstep >= 1 else 2
-        tdec = 2 if tstep < 0.5 else 1
-        v = flo
-        while v <= fhi + 1e-9:
-            y = pyf(v)
+        if fsel:
+            lo0, hi0, step0 = flo, fhi, fstep
+            primary = pyf
+            left_title, left_color = "频率（计数）", INK
+        else:
+            lo0, hi0, step0 = tlo, thi, tstep
+            primary = pyt
+            left_title, left_color = "温度（℃）", "#6E8C63"
+        dec = 0 if step0 >= 1 else (2 if step0 < 0.5 else 1)
+        v = lo0
+        while v <= hi0 + 1e-9:
+            y = primary(v)
             c.create_line(x0, y, x1, y, fill=GRID)
-            c.create_text(x0 - 8, y, text=f"{v:,.{fdec}f}", anchor="e", fill=SUB,
+            c.create_text(x0 - 8, y, text=f"{v:,.{dec}f}", anchor="e", fill=SUB,
                           font=("Microsoft YaHei UI", 8))
-            v += fstep
-        v = tlo
-        while v <= thi + 1e-9:
-            c.create_text(x1 + 8, pyt(v), text=f"{v:.{tdec}f}", anchor="w", fill="#6E8C63",
-                          font=("Microsoft YaHei UI", 8))
-            v += tstep
+            v += step0
+        if has_right:
+            tdec = 2 if tstep < 0.5 else 1
+            v = tlo
+            while v <= thi + 1e-9:
+                c.create_text(x1 + 8, pyt(v), text=f"{v:.{tdec}f}", anchor="w",
+                              fill="#6E8C63", font=("Microsoft YaHei UI", 8))
+                v += tstep
 
-        step = pick_step(span)
-        fmt = "%H:%M:%S" if span <= 3600 else "%H:%M"
-        t, ticks = t0, []
-        while t <= t1 and len(ticks) < 12:
-            ticks.append(t)
-            t += dt.timedelta(seconds=step)
-        for t in ticks:
-            x = px(t)
-            c.create_line(x, y0, x, y1, fill="#F3F4F6")
-            c.create_text(x, y1 + 14, text=t.strftime(fmt), fill=SUB,
-                          font=("Microsoft YaHei UI", 8))
-
-        for cname, color in CH_COLORS.items():
-            if not self.var_ch[cname].get():
-                continue
-            k = int(cname[-1]) - 1
-            for key, ymap, width, stroke in (("f", pyf, 2, color), ("t", pyt, 1, CH_TEMP)):
-                pts, prev = [], None
-                for r in rows:
-                    v = r[key][k]
-                    if v is None or (key == "f" and v < MIN_FREQ):
-                        prev = None
-                        continue
-                    if prev is not None and (r["ts"] - prev).total_seconds() > GAP_S:
-                        pts.append(None)
-                    pts.append((px(r["ts"]), ymap(v)))
-                    prev = r["ts"]
-                seg = []
-                for p in pts + [None]:
-                    if p is None:
-                        if len(seg) > 1:
-                            c.create_line(*[q for xy in seg for q in xy], fill=stroke,
-                                          width=width, smooth=False)
-                        elif len(seg) == 1:      # 只有一个点时画个点，否则看起来像没数据
-                            sx, sy = seg[0]
-                            c.create_oval(sx - 2, sy - 2, sx + 2, sy + 2, fill=stroke, outline="")
-                        seg = []
-                    else:
-                        seg.append(p)
-
-        c.create_text(x0 - 8, y0 - 10, text="频率（计数）", anchor="sw", fill=INK,
-                      font=("Microsoft YaHei UI", 9, "bold"))
-        c.create_text(x1 + 8, y0 - 10, text="温度（℃）", anchor="se", fill="#6E8C63",
-                      font=("Microsoft YaHei UI", 9, "bold"))
-        c.create_text((x0 + x1) / 2, h - 12, text="时间", fill=SUB, font=("Microsoft YaHei UI", 9))
+        self._draw_time_axis(c, rows, px, span, x0, x1, y0, y1, h)
+        for d in sel:
+            ymap = pyf if d["field"] == "f" else pyt
+            self._plot_series(c, rows, d, ymap, px)
+        c.create_text(x0 - 8, y0 - 10, text=left_title, anchor="sw",
+                      fill=left_color, font=("Microsoft YaHei UI", 9, "bold"))
+        if has_right:
+            c.create_text(x1 + 8, y0 - 10, text="温度（℃）", anchor="se",
+                          fill="#6E8C63", font=("Microsoft YaHei UI", 9, "bold"))
 
         lx = x0 + 6
-        for cname, color in CH_COLORS.items():
-            if not self.var_ch[cname].get():
-                continue
-            c.create_line(lx, y0 - 32, lx + 18, y0 - 32, fill=color, width=2)
-            c.create_text(lx + 22, y0 - 32, text=cname, anchor="w", fill=SUB,
+        for d in sel:
+            dash = d.get("dash")
+            kw = {"dash": dash} if dash else {}
+            c.create_line(lx, y0 - 32, lx + 18, y0 - 32, fill=d["color"],
+                          width=d.get("width", 2), **kw)
+            c.create_text(lx + 22, y0 - 32, text=d["legend"], anchor="w", fill=SUB,
                           font=("Microsoft YaHei UI", 8))
-            lx += 56
-        c.create_line(lx + 4, y0 - 32, lx + 18, y0 - 32, fill=CH_TEMP, width=1)
-        c.create_text(lx + 22, y0 - 32, text="温度", anchor="w", fill=SUB,
-                      font=("Microsoft YaHei UI", 8))
+            lx += max(48, 12 * len(d["legend"]) + 32)
+        self._hover_series(c, rows, sel, px,
+                           {d["id"]: (pyf if d["field"] == "f" else pyt) for d in sel},
+                           x0, x1, y0, y1)
 
-        hov = self._hover
-        if hov and x0 <= hov[0] <= x1:
-            frac = (hov[0] - x0) / max(x1 - x0, 1)
-            idx = min(len(rows) - 1, max(0, round(frac * (len(rows) - 1))))
-            r = rows[idx]
-            x = px(r["ts"])
-            c.create_line(x, y0, x, y1, fill="#9CA3AF", dash=(4, 3))
-            for cname, color in CH_COLORS.items():
-                k = int(cname[-1]) - 1
-                v = r["f"][k]
-                if v is not None and v >= MIN_FREQ:
-                    c.create_oval(x - 4, pyf(v) - 4, x + 4, pyf(v) + 4,
-                                  outline=color, width=2, fill=CARD)
-            lines = [f"{r['ts']:%m-%d %H:%M:%S}  {r['dev']}"]
-            for cname in CH_COLORS:
-                k = int(cname[-1]) - 1
-                f_, t_ = r["f"][k], r["t"][k]
-                if f_ is None and t_ is None:
-                    continue
-                lines.append(f"{cname}   {f_ if f_ is not None else '—'} 计数   "
-                             f"{t_ if t_ is not None else '—'} ℃")
-            from tkinter import font as tkfont
-            fnt = tkfont.Font(family="Microsoft YaHei UI", size=8, weight="bold")
-            tw = max(fnt.measure(t) for t in lines) + 24
-            th = 20 * len(lines) + 14
-            bx = x + 12 if x + 12 + tw < x1 else x - 12 - tw
-            c.create_rectangle(bx, y0 + 10, bx + tw, y0 + 10 + th,
-                               fill="#FFFFFF", outline="#D1D5DB")
-            for i, text in enumerate(lines):
-                c.create_text(bx + 12, y0 + 22 + i * 20, text=text, anchor="w", fill=INK,
-                              font=("Microsoft YaHei UI", 8, "bold" if i == 0 else "normal"))
-
-    def _redraw_generic(self, rows: list[dict]) -> None:
-        """非应力应变/裂缝类型：把解析出的数值字段画成通用曲线。"""
+    def _redraw_generic(self, rows: list[dict], sel: list[dict] | None = None) -> None:
+        """非应力应变/裂缝类型：只画勾选的数值字段；按单位最多分成左右两轴。"""
         c, w, h = self.canvas, self.canvas.winfo_width(), self.canvas.winfo_height()
-        L, R, T, B = 74, 30, 52, 46
-        x0, x1, y0, y1 = L, w - R, T, h - B
-        t0, t1 = rows[0]["ts"], rows[-1]["ts"]
-        span = max((t1 - t0).total_seconds(), 1.0)
-
-        keys: list[str] = []
-        for r in rows:
-            vals = r.get("values") or {}
-            for k, v in vals.items():
-                if isinstance(v, (int, float)) and not isinstance(v, bool) \
-                        and k not in keys and k not in ("原始值", "字节序"):
-                    keys.append(k)
-            if len(keys) >= 4:
-                break
-        keys = keys[:4]
-        last = rows[-1]
-        if not keys:
+        if sel is None:
+            sel = self._selected_series()
+        if not sel:
             c.create_text(w / 2, h / 2,
-                          text=f"{last.get('type_name') or '传感器'}：暂无数值曲线\n"
+                          text="在上方「曲线参数」里勾选要显示的参数",
+                          fill=SUB, font=("Microsoft YaHei UI", 12))
+            return
+        units: list[str] = []
+        for d in sel:
+            u = d.get("unit") or ""
+            if u not in units:
+                units.append(u)
+        axis_count = 1 if len(units) <= 1 else 2
+        for d in sel:
+            u = d.get("unit") or ""
+            d["axis"] = 1 if (axis_count == 2 and u != units[0]) else 0
+
+        vals: dict[int, list[float]] = {0: [], 1: []}
+        for d in sel:
+            for r in rows:
+                v = self._series_value(d, r)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    vals[d["axis"]].append(float(v))
+        if not vals[0] and not vals[1]:
+            last = rows[-1]
+            c.create_text(w / 2, h / 2,
+                          text=f"{last.get('type_name') or '传感器'}：所选参数没有数值\n"
                                f"{last.get('values') or ''}",
                           fill=SUB, font=("Microsoft YaHei UI", 11), justify="center")
             return
 
-        allv = [float((r.get("values") or {}).get(k)) for r in rows
-                for k in keys if isinstance((r.get("values") or {}).get(k), (int, float))
-                and not isinstance((r.get("values") or {}).get(k), bool)]
-        lo, hi, step = nice_axis(min(allv), max(allv))
-        ycolors = list(CH_COLORS.values())
+        specs: dict[int, tuple[float, float, float]] = {}
+        for ax in (0, 1):
+            if ax == 1 and axis_count < 2:
+                continue
+            arr = vals[ax]
+            if not arr:
+                specs[ax] = (0.0, 1.0, 0.1)
+                continue
+            u = units[0] if ax == 0 else next(
+                (d.get("unit") or "" for d in sel if d["axis"] == ax), "")
+            pad = 0.15 if u in ("℃", "°") else 0.08
+            specs[ax] = nice_axis(min(arr), max(arr), pad=pad,
+                                  ticks=4 if pad == 0.15 else 5)
+
+        L, T, B = 74, 52, 46
+        R = 78 if axis_count == 2 else 30
+        x0, x1, y0, y1 = L, w - R, T, h - B
+        t0, t1 = rows[0]["ts"], rows[-1]["ts"]
+        span = max((t1 - t0).total_seconds(), 1.0)
 
         def px(ts):
             return x0 + (ts - t0).total_seconds() / span * (x1 - x0)
 
-        def py(v):
-            return y1 - (v - lo) / (hi - lo) * (y1 - y0)
+        def makepy(ax):
+            lo, hi, _step = specs[ax]
+            return lambda v: y1 - (v - lo) / (hi - lo) * (y1 - y0)
 
-        dec = 0 if step >= 1 else 2
-        v = lo
-        while v <= hi + 1e-9:
-            y = py(v)
+        py0 = makepy(0)
+        py1 = makepy(1) if 1 in specs else py0
+
+        lo0, hi0, step0 = specs[0]
+        dec = 0 if step0 >= 1 else (2 if step0 < 0.5 else 1)
+        v = lo0
+        while v <= hi0 + 1e-9:
+            y = py0(v)
             c.create_line(x0, y, x1, y, fill=GRID)
             c.create_text(x0 - 8, y, text=f"{v:,.{dec}f}", anchor="e", fill=SUB,
                           font=("Microsoft YaHei UI", 8))
-            v += step
-        tstep = pick_step(span)
-        fmt = "%H:%M:%S" if span <= 3600 else "%H:%M"
-        t, ticks = t0, []
-        while t <= t1 and len(ticks) < 12:
-            ticks.append(t)
-            t += dt.timedelta(seconds=tstep)
-        for t in ticks:
-            x = px(t)
-            c.create_line(x, y0, x, y1, fill="#F3F4F6")
-            c.create_text(x, y1 + 14, text=t.strftime(fmt), fill=SUB,
-                          font=("Microsoft YaHei UI", 8))
-        for idx, k in enumerate(keys):
-            color = ycolors[idx % len(ycolors)]
-            pts, prev = [], None
-            for r in rows:
-                val = (r.get("values") or {}).get(k)
-                if not isinstance(val, (int, float)) or isinstance(val, bool):
-                    prev = None
-                    continue
-                if prev is not None and (r["ts"] - prev).total_seconds() > GAP_S:
-                    pts.append(None)
-                pts.append((px(r["ts"]), py(val)))
-                prev = r["ts"]
-            seg = []
-            for pt in pts + [None]:
-                if pt is None:
-                    if len(seg) > 1:
-                        c.create_line(*[q for xy in seg for q in xy], fill=color,
-                                      width=2, smooth=False)
-                    elif len(seg) == 1:
-                        sx, sy = seg[0]
-                        c.create_oval(sx - 2, sy - 2, sx + 2, sy + 2, fill=color, outline="")
-                    seg = []
-                else:
-                    seg.append(pt)
-        c.create_text(x0 - 8, y0 - 10, text="传感器读数", anchor="sw", fill=INK,
-                      font=("Microsoft YaHei UI", 9, "bold"))
-        c.create_text((x0 + x1) / 2, h - 12, text="时间", fill=SUB,
-                      font=("Microsoft YaHei UI", 9))
-        lx = x0 + 6
-        for idx, k in enumerate(keys):
-            color = ycolors[idx % len(ycolors)]
-            c.create_line(lx, y0 - 32, lx + 18, y0 - 32, fill=color, width=2)
-            c.create_text(lx + 22, y0 - 32, text=k, anchor="w", fill=SUB,
-                          font=("Microsoft YaHei UI", 8))
-            lx += max(70, 12 * len(k) + 34)
+            v += step0
+        if 1 in specs:
+            lo1, hi1, step1 = specs[1]
+            dec1 = 0 if step1 >= 1 else (2 if step1 < 0.5 else 1)
+            v = lo1
+            while v <= hi1 + 1e-9:
+                c.create_text(x1 + 8, py1(v), text=f"{v:,.{dec1}f}", anchor="w",
+                              fill="#6E8C63", font=("Microsoft YaHei UI", 8))
+                v += step1
 
-        hov = self._hover
-        if hov and x0 <= hov[0] <= x1:
-            frac = (hov[0] - x0) / max(x1 - x0, 1)
-            idx = min(len(rows) - 1, max(0, round(frac * (len(rows) - 1))))
-            r = rows[idx]
-            x = px(r["ts"])
-            c.create_line(x, y0, x, y1, fill="#9CA3AF", dash=(4, 3))
-            lines = [f"{r['ts']:%m-%d %H:%M:%S}  {r['dev']}  {r.get('type_name') or ''}"]
-            for k in keys:
-                lines.append(f"{k}   {(r.get('values') or {}).get(k)}")
-            from tkinter import font as tkfont
-            fnt = tkfont.Font(family="Microsoft YaHei UI", size=8, weight="bold")
-            tw = max(fnt.measure(t) for t in lines) + 24
-            th = 20 * len(lines) + 14
-            bx = x + 12 if x + 12 + tw < x1 else x - 12 - tw
-            c.create_rectangle(bx, y0 + 10, bx + tw, y0 + 10 + th,
-                               fill="#FFFFFF", outline="#D1D5DB")
-            for i, text in enumerate(lines):
-                c.create_text(bx + 12, y0 + 22 + i * 20, text=text, anchor="w", fill=INK,
-                              font=("Microsoft YaHei UI", 8, "bold" if i == 0 else "normal"))
+        self._draw_time_axis(c, rows, px, span, x0, x1, y0, y1, h)
+        for d in sel:
+            self._plot_series(c, rows, d, py0 if d["axis"] == 0 else py1, px)
+        left_title = self._axis_title(sel, 0, units[0] if units else "")
+        c.create_text(x0 - 8, y0 - 10, text=left_title or "数值", anchor="sw",
+                      fill=INK, font=("Microsoft YaHei UI", 9, "bold"))
+        if axis_count == 2:
+            right_title = self._axis_title(sel, 1, units[1] if len(units) > 1 else "")
+            c.create_text(x1 + 8, y0 - 10, text=right_title or "数值", anchor="se",
+                          fill="#6E8C63", font=("Microsoft YaHei UI", 9, "bold"))
+
+        lx = x0 + 6
+        for d in sel:
+            c.create_line(lx, y0 - 32, lx + 18, y0 - 32, fill=d["color"],
+                          width=d.get("width", 2))
+            c.create_text(lx + 22, y0 - 32, text=d["label"], anchor="w", fill=SUB,
+                          font=("Microsoft YaHei UI", 8))
+            lx += max(70, 12 * len(d["label"]) + 34)
+        self._hover_series(c, rows, sel, px,
+                           {d["id"]: (py0 if d["axis"] == 0 else py1) for d in sel},
+                           x0, x1, y0, y1)
 
 
 class ParseTab(ttk.Frame):
@@ -3151,9 +3389,11 @@ class TimerDialog(tk.Toplevel):
         now = dt.datetime.now().replace(microsecond=0)
         start = now + dt.timedelta(minutes=offset)
         params = ep.build_timer_params(self.sensor, start, rpt, n, mode, count, freq)
-        clock_frame = ep.set_clock(self.module, self.board, now, sensor_type=self.sensor)
+        bc = bool(self.monitor.var_broadcast.get())
+        clock_frame = ep.set_clock(self.module, self.board, now,
+                                   sensor_type=self.sensor, broadcast=bc)
         timer_frame = ep.build_command(self.module, self.board, 0x31, params,
-                                       sensor_type=self.sensor)
+                                       sensor_type=self.sensor, broadcast=bc)
         return clock_frame, timer_frame, params, now, start, offset, unit
 
     def _update_preview(self) -> None:
@@ -3166,6 +3406,7 @@ class TimerDialog(tk.Toplevel):
             self.var_mode.set(f"采集模式 M=0x{mode:02X} → {mode_txt}")
             expl = ep.describe_params(0x31, params, sensor_type=self.sensor)
             text = (
+                f"{'广播模式：ID=FFFFFFFFFFFFFF，RFM=FFFFCH' if self.monitor.var_broadcast.get() else ''}\n"
                 f"对时时间（0x2C）：{now:%Y-%m-%d %H:%M:%S}\n"
                 f"定时开始（0x31）：{start:%Y-%m-%d %H:%M:%S}（对时后 {offset} 分钟）\n"
                 f"定时间隔：每 {self.var_n.get()} {unit}；{expl}\n\n"
@@ -3194,7 +3435,9 @@ class TimerDialog(tk.Toplevel):
             return
         mode = ep.timer_mode(self.var_return.get(), self.var_save.get())
         self.var_status.set("正在发送对时帧…")
-        self.monitor.log("info", f"定时采集：对时 0x2C → {now:%Y-%m-%d %H:%M:%S}")
+        bc = bool(self.monitor.var_broadcast.get())
+        self.monitor.log("info", f"定时采集：对时 0x2C"
+                                 f"{'（广播）' if bc else ''} → {now:%Y-%m-%d %H:%M:%S}")
         self.monitor.log("info", f"定时采集 0x31：{ep.describe_params(0x31, params, sensor_type=self.sensor)}")
         self.monitor.var_send.set(" ".join(f"{b:02X}" for b in clock_frame))
         if not self.monitor.send_now(clock_frame):
@@ -3427,26 +3670,30 @@ class UpgradeDialog(tk.Toplevel):
 
 
 class SettingsDialog(tk.Toplevel):
-    """右上角「⚙ 设置」：AI 接口地址 / 模型 / Key，并能验证连接。"""
+    """右上角「⚙ 设置」：AI 接口配置 + 程序更新（本地文件 / 检测更新）。"""
 
-    def __init__(self, master, cfg_path: Path, on_saved=None) -> None:
+    def __init__(self, master, cfg_path: Path, on_saved=None,
+                 app_dir: Path | None = None) -> None:
         super().__init__(master)
-        self.title("设置 · AI 接口")
+        self.title("设置")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.transient(master)
         self.grab_set()
-        self.cfg_path = cfg_path
+        self.cfg_path = Path(cfg_path)
+        self.app_dir = Path(app_dir) if app_dir is not None else self.cfg_path.parent
         self.on_saved = on_saved
         self._busy = False
-        cfg = ai_bridge.load_config(cfg_path)
+        self._update_busy = False
+        cfg = ai_bridge.load_config(self.cfg_path)
         self._saved_cfg = cfg
 
         wrap = tk.Frame(self, bg=BG, padx=18, pady=14)
         wrap.pack(fill="both", expand=True)
-        tk.Label(wrap, text="AI 接口", bg=BG, fg=INK,
+        tk.Label(wrap, text="设置", bg=BG, fg=INK,
                  font=("Microsoft YaHei UI", 11, "bold")).grid(row=0, column=0, columnspan=3, sticky="w")
-        tk.Label(wrap, text="生成分析包后，可以直接在这里调用模型；不填 Key 也能导出 .md 自己粘到别处。",
+        tk.Label(wrap, text="AI 接口用于分析页调用模型；不填 Key 也能导出 .md。"
+                            "程序更新只替换程序文件，数据库/数据/日志/配置原地保留。",
                  bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
                  ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 10))
 
@@ -3479,8 +3726,24 @@ class SettingsDialog(tk.Toplevel):
                  font=("Microsoft YaHei UI", 9), wraplength=420, justify="left"
                  ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 4))
 
+        upd = tk.LabelFrame(wrap, text=" 程序更新 ", bg=BG, fg=SUB, padx=10, pady=8)
+        upd.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        self.btn_update_local = ttk.Button(upd, text="本地文件更新", command=self.update_local)
+        self.btn_update_local.pack(side="left")
+        self.btn_update_check = ttk.Button(upd, text="检测更新", command=self.check_update)
+        self.btn_update_check.pack(side="left", padx=(8, 0))
+        self.var_restart = tk.BooleanVar(value=True)
+        ttk.Checkbutton(upd, text="更新完成后自动重启", variable=self.var_restart
+                        ).pack(side="left", padx=(14, 0))
+        tk.Label(upd, text="仓库地址已内置", bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8)).pack(side="right")
+        self.var_update_status = tk.StringVar(value="")
+        tk.Label(wrap, textvariable=self.var_update_status, bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
+                 ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
         btns = tk.Frame(wrap, bg=BG)
-        btns.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        btns.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self.btn_test = ttk.Button(btns, text="验证连接", command=self.test)
         self.btn_test.pack(side="left")
         ttk.Button(btns, text="取消", command=self.destroy).pack(side="right")
@@ -3581,6 +3844,145 @@ class SettingsDialog(tk.Toplevel):
         if self.on_saved:
             self.on_saved()
         self.destroy()
+
+    # ---------------------------------------------------------------- 程序更新
+    def _log_update(self, level: str, event: str, message: str, detail="") -> None:
+        try:
+            self.master.log_event(level, "update", event, message, detail)
+        except Exception:                         # noqa: BLE001
+            pass
+
+    def _run_update(self, fn, done, label: str) -> None:
+        """后台执行检查/下载，轮询结果回界面线程。"""
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self.btn_update_local.configure(state="disabled")
+        self.btn_update_check.configure(state="disabled")
+        self.var_update_status.set(label)
+        holder: dict = {}
+
+        def work():
+            try:
+                holder["r"] = fn()
+            except Exception as exc:              # noqa: BLE001
+                holder["r"] = {"__error__": f"{type(exc).__name__}: {exc}"}
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            if "r" not in holder:
+                self.after(150, poll)
+                return
+            self._update_busy = False
+            self.btn_update_local.configure(state="normal")
+            self.btn_update_check.configure(state="normal")
+            r = holder["r"]
+            if isinstance(r, dict) and "__error__" in r:
+                self.var_update_status.set("✗ " + r["__error__"])
+                self._log_update("ERROR", "update.failed", r["__error__"])
+            else:
+                done(r)
+
+        self.after(150, poll)
+
+    def _start_upgrade(self, pkg: Path, note: str, confirm: bool = True) -> None:
+        if confirm and not messagebox.askyesno(
+                "确认更新",
+                "更新只替换程序文件，数据库 / 数据 / 事件日志 / 输出 / 配置保持原位。\n"
+                "确认后工作台会退出，更新完成会自动重启。\n\n继续吗？", parent=self):
+            return
+        try:
+            upg.start_upgrade(pkg, self.app_dir, pid=os.getpid(),
+                              restart=self.var_restart.get())
+        except Exception as exc:                  # noqa: BLE001
+            self.var_update_status.set("✗ " + str(exc))
+            self._log_update("ERROR", "update.failed", str(exc))
+            return
+        self.var_update_status.set("已安排更新，工作台即将退出并重启…")
+        self._log_update("INFO", "update.scheduled", f"已安排更新：{pkg.name}",
+                         {"package": str(pkg), "app_dir": str(self.app_dir)})
+        self.after(700, self.master.destroy)
+
+    def update_local(self) -> None:
+        """本地文件更新：选安装程序 .exe 或只含程序文件的 .zip。"""
+        if self._update_busy:
+            return
+        p = filedialog.askopenfilename(
+            title="选择本地更新文件",
+            filetypes=[("安装程序或升级包", "*.exe *.zip"), ("全部", "*.*")],
+            parent=self)
+        if not p:
+            return
+        try:
+            path = Path(p)
+            if not path.exists():
+                raise FileNotFoundError(p)
+            if path.suffix.lower() == ".zip":
+                upg.validate_zip(path)
+            elif path.suffix.lower() != ".exe":
+                raise ValueError("只支持 .exe 安装程序或 .zip 升级包")
+            self._start_upgrade(path, f"使用本地文件 {path.name}")
+        except Exception as exc:                  # noqa: BLE001
+            self.var_update_status.set("✗ " + str(exc))
+            self._log_update("ERROR", "update.failed", str(exc))
+
+    def _download_and_upgrade(self, asset: dict) -> None:
+        name = asset.get("name") or "upgrade.exe"
+        url = asset.get("browser_download_url") or ""
+        if not url:
+            self.var_update_status.set("这个资产没有下载地址")
+            return
+        dest = self.app_dir / "升级缓存" / name
+        expected = asset.get("digest") or ""
+
+        def done(path):
+            self._start_upgrade(Path(path), f"已下载 {Path(path).name}", confirm=False)
+
+        self._run_update(
+            lambda: upg.download_file(
+                url, dest, expected_sha256=expected,
+                progress=lambda got, total: self.after(
+                    0, lambda: self.var_update_status.set(
+                        f"正在下载 {name}… {got // 1024 // 1024} MB"
+                        + (f" / {total // 1024 // 1024} MB" if total else "")))),
+            done, f"正在下载 {name}…")
+
+    def check_update(self) -> None:
+        """检测更新：仓库已写死在 升级.py，有新版就询问后下载并进入更新。"""
+        if self._update_busy:
+            return
+
+        def done(rel: dict):
+            try:
+                tag = rel.get("tag_name") or rel.get("name") or "?"
+                notes = (rel.get("body") or "").strip()
+                asset = upg.pick_asset(rel)
+                if not asset:
+                    msg = f"Release {tag} 没有可用的安装包（.exe/.zip）。"
+                    self.var_update_status.set(msg)
+                    self._log_update("WARNING", "update.no_asset", msg)
+                    return
+                if not upg.is_newer(tag, APP_VERSION):
+                    msg = f"当前已是最新版本（远端 {tag}）。"
+                    self.var_update_status.set(msg)
+                    self._log_update("INFO", "update.latest", msg)
+                    return
+                self.var_update_status.set(f"发现新版本 {tag}：{asset.get('name', '')}")
+                self._log_update("INFO", "update.available", f"发现新版本 {tag}")
+                if not messagebox.askyesno(
+                        "发现新版本",
+                        f"发现新版本 {tag}\n\n{notes[:500]}\n\n是否立即下载并更新？",
+                        parent=self):
+                    return
+                self._download_and_upgrade(asset)
+            except Exception as exc:              # noqa: BLE001
+                self.var_update_status.set("✗ " + str(exc))
+                self._log_update("ERROR", "update.failed", str(exc))
+
+        self._run_update(lambda: upg.fetch_latest_release(), done, "正在检测更新…")
 
 
 class AITab(ttk.Frame):
@@ -4323,6 +4725,7 @@ class DebugConsole(tk.Toplevel):
         tk.Label(top, textvariable=self.v_cmd_type, bg=BG, fg=INK,
                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 16))
         tk.Label(top, text="指令", bg=BG, fg=SUB, font=UI).pack(side="left")
+        self.v_broadcast = tk.BooleanVar(value=False)
         choices = self._cmd_choices()
         self.v_cmd = tk.StringVar(value=choices[4] if len(choices) > 4 else (choices[0] if choices else ""))
         self.cb_cmd = ttk.Combobox(top, textvariable=self.v_cmd, values=choices,
@@ -4337,6 +4740,16 @@ class DebugConsole(tk.Toplevel):
         self.ent_cmd_param.bind("<KeyRelease>", lambda _e: self._cmd_build(live=True))
         ttk.Button(top, text="生成帧", width=8, command=self._cmd_build).pack(side="left", padx=3)
         ttk.Button(top, text="发送", width=6, command=self._cmd_send).pack(side="left", padx=3)
+
+        bcrow = tk.Frame(f, bg=BG)
+        bcrow.pack(fill="x", pady=(6, 0))
+        tk.Checkbutton(bcrow, text="广播", variable=self.v_broadcast,
+                       bg=BG, fg="#B45309", activebackground=BG,
+                       selectcolor=BG, font=UI,
+                       command=self._cmd_broadcast_changed).pack(side="left")
+        tk.Label(bcrow, text="ID=FFFFFFFFFFFFFF，RFM=FFFFCH；只列出支持广播的指令",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(
+                     side="left", padx=(8, 0))
 
         tk.Label(f, text="帧预览（HEX）", bg=BG, fg=SUB, font=UI).pack(anchor="w", pady=(10, 0))
         self.v_cmd_frame = tk.StringVar()
@@ -4391,7 +4804,7 @@ class DebugConsole(tk.Toplevel):
             name = ep.TYPE_NAMES.get(code, f"未知(0x{code:02X})")
             n = ep.SENSORS.get(code, {}).get("payload", 0)
             self.v_cmd_type.set(f"{name} (0x{code:02X}, 数据 {n} 字节)")
-        specs = ep.commands_for(code)
+        specs = ep.commands_for(code, broadcast=self.v_broadcast.get())
         self.cb_cmd.configure(values=[s.label() for s in specs])
         codes = [s.code for s in specs]
         if self._cmd_code() not in codes and specs:
@@ -4401,10 +4814,13 @@ class DebugConsole(tk.Toplevel):
         self._rebuild_quick(code)
         self._cmd_build()
 
+    def _cmd_broadcast_changed(self) -> None:
+        self._cmd_type_changed()
+
     def _rebuild_quick(self, code: int | None) -> None:
         for w in self.quick_frame.winfo_children():
             w.destroy()
-        for spec in ep.quick_commands(code):
+        for spec in ep.quick_commands(code, broadcast=self.v_broadcast.get()):
             ttk.Button(self.quick_frame, text=spec.quick, width=11,
                        command=lambda c=spec.code: self._cmd_quick(c)).pack(side="left", padx=(0, 4))
 
@@ -4417,7 +4833,8 @@ class DebugConsole(tk.Toplevel):
         self.v_cmd_param.set(" ".join(f"{b:02X}" for b in params) if params else "")
 
     def _cmd_choices(self) -> list[str]:
-        return [s.label() for s in ep.commands_for(self._type_code())]
+        return [s.label() for s in ep.commands_for(self._type_code(),
+                                                  broadcast=self.v_broadcast.get())]
 
     def _cmd_code(self) -> int:
         code = ep.command_code_of_label(self.v_cmd.get())
@@ -4451,13 +4868,14 @@ class DebugConsole(tk.Toplevel):
             params = self._cmd_params()
             if params is None:
                 params = ep.default_params_for(cmd)
-            err = ep.param_error(cmd, params)
+            err = ep.param_error(cmd, params, sensor_type=code)
             if err:
                 self.v_cmd_frame.set("")
                 self.v_cmd_hint.set(err)
                 return
             frame = ep.build_command(self.tab.module_bytes(), self.tab.board_bytes(code),
-                                     cmd, params, sensor_type=code)
+                                     cmd, params, sensor_type=code,
+                                     broadcast=self.v_broadcast.get())
         except Exception as e:                  # noqa: BLE001
             self.v_cmd_frame.set("")
             self.v_cmd_hint.set(f"生成失败：{e}")
@@ -4920,4 +5338,3 @@ if __name__ == "__main__":
         import traceback as _tb
         _log_exception(*sys.exc_info())
         raise SystemExit(1)
-

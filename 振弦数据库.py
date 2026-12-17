@@ -214,6 +214,15 @@ def _import_one(conn: sqlite3.Connection, df: pd.DataFrame, key: str,
                 meta: dict, src: str) -> dict:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    # 同一块板的 155 文件解析（短号）与实时/64 字节（完整板号）可能写法不同；
+    # 若库中已有完整板号对应的板，沿用它的 board_no，避免再建一个「0004」。
+    full = (meta.get("board_full") or "").strip()
+    if full:
+        hit = conn.execute(
+            "SELECT board_no FROM board WHERE board_full=? ORDER BY n_rows DESC, id LIMIT 1",
+            (full,)).fetchone()
+        if hit and hit["board_no"]:
+            key = hit["board_no"]
     row = conn.execute("SELECT id, n_rows FROM board WHERE board_no=?", (key,)).fetchone()
     if row is None:
         cur = conn.execute(

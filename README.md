@@ -15,13 +15,11 @@
 
 ## 下载安装
 
-到本仓库的 **Releases** 下载最新安装程序。当前 v1.31 的 Release 资产名为：
+到本仓库的 **Releases** 下载最新安装程序，例如：
 
 ```text
-ZhenXian_Workbench_Setup_v1.31.exe
+振弦工作台_安装程序_v1.31.exe
 ```
-
-本地构建时默认生成 `振弦工作台_安装程序_v1.31.exe`，两者内容相同。
 
 安装后默认位于 `D:\振弦工作台`。安装程序覆盖安装只替换 `振弦工作台.exe` 与 `_internal/`，不会覆盖：
 
@@ -58,7 +56,7 @@ python 生成交互图表.py 振弦应变数据.txt
 
 ```powershell
 pyinstaller --noconfirm --clean --windowed --name "振弦工作台" ^
-  --distpath dist_app --workpath build_ws --specpath build_ws ^
+  --distpath dist_app132 --workpath build_ws132 --specpath build_ws132 ^
   --hidden-import e22_proto --collect-submodules serial --collect-submodules openpyxl ^
   振弦工作台.py
 ```
@@ -66,19 +64,20 @@ pyinstaller --noconfirm --clean --windowed --name "振弦工作台" ^
 安装器使用 `_payload.zip`（仅含 `振弦工作台.exe` 与 `_internal/`）：
 
 ```powershell
-Compress-Archive -Path "dist_app\振弦工作台\振弦工作台.exe","dist_app\振弦工作台\_internal" ^
+Compress-Archive -Path "dist_app132\振弦工作台\振弦工作台.exe","dist_app132\振弦工作台\_internal" ^
   -DestinationPath _payload.zip -CompressionLevel Optimal -Force
 
 pyinstaller --noconfirm --clean --onefile --noconsole --runtime-tmpdir . ^
   --add-data "<仓库绝对路径>\_payload.zip;." ^
-  --name "振弦工作台_安装程序_v1.31" --distpath dist_setup131 ^
+  --name "振弦工作台_安装程序_v1.32" --distpath dist_setup132 ^
   安装器.py
 ```
 
 ## GitHub Release 升级
 
 在 GitHub 仓库的 Release 中上传 `振弦工作台_安装程序_*.exe`（或只含程序文件的 `.zip`）。
-在工作台右上角「⬆ 升级」里填写 `owner/repo`，点「检查更新」即可下载安装。
+工作台右上角「⚙ 设置 → 程序更新」只保留「本地文件更新」和「检测更新」两个按钮，
+仓库地址已内置；点「检测更新」即可下载安装。
 
 升级脚本只替换程序文件，不覆盖 `数据库/`、`数据/`、`事件日志/`、`输出/` 和配置文件。
 

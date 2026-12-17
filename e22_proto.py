@@ -166,6 +166,8 @@ COMMAND_LIST: list[CommandSpec] = [
 ]
 
 COMMANDS: dict[int, CommandSpec] = {c.code: c for c in COMMAND_LIST}
+# 协议文档表 2：只有这些指令支持广播；广播时 ID=FFFFFFFFFFFFFF、RFM地址信道=FFFFCH
+BROADCAST_CODES = {0x00, 0x0A, 0x0B, 0x0C, 0x0D, 0x18, 0x2B, 0x2C, 0x31, 0x34, 0x35}
 # 兼容旧接口（四元组列表）
 CMDS: list[tuple[int, str, str, str]] = [(c.code, c.name, c.params, c.note) for c in COMMAND_LIST]
 
@@ -189,11 +191,23 @@ def command_code_of_label(label: str) -> int | None:
     return None
 
 
-def commands_for(sensor_code: int | None) -> list[CommandSpec]:
-    """返回该传感器类型可用的指令；None=未指定类型，返回全部指令。"""
+def broadcast_module(mod: bytes) -> bytes:
+    """广播地址：RFM 地址信道 = FF FF CH（CH 为通讯号最后一个字节）。"""
+    mod = bytes(mod)
+    if len(mod) != 3:
+        raise ValueError("通讯号必须是 3 字节")
+    return b"\xff\xff" + mod[2:3]
+
+
+def commands_for(sensor_code: int | None, broadcast: bool = False) -> list[CommandSpec]:
+    """返回该传感器类型可用的指令；broadcast=True 时只返回文档允许广播的指令。"""
     if sensor_code is None:
-        return list(COMMAND_LIST)
-    return [c for c in COMMAND_LIST if c.sensors is None or sensor_code in c.sensors]
+        out = list(COMMAND_LIST)
+    else:
+        out = [c for c in COMMAND_LIST if c.sensors is None or sensor_code in c.sensors]
+    if broadcast:
+        out = [c for c in out if c.code in BROADCAST_CODES]
+    return out
 
 
 def default_params_for(code: int) -> bytes:
@@ -204,9 +218,9 @@ def default_params_for(code: int) -> bytes:
     return spec.default_params if spec else b""
 
 
-def quick_commands(sensor_code: int | None) -> list[CommandSpec]:
+def quick_commands(sensor_code: int | None, broadcast: bool = False) -> list[CommandSpec]:
     """快捷栏按钮：按传感器类型筛选后的、带 quick 文字的指令。"""
-    return [c for c in commands_for(sensor_code) if c.quick]
+    return [c for c in commands_for(sensor_code, broadcast=broadcast) if c.quick]
 
 
 _PARAM_LEN = {0x0A: 2, 0x0F: 2, 0x1B: 1, 0x2C: 7, 0x31: 9,
@@ -434,43 +448,59 @@ def payload_len(bid: str | bytes, default: int = DEFAULT_TYPE,
 
 # ---------------------------------------------------------------- 帧组装
 def build_frame(mod: bytes, bid: bytes, cmd: int, params: bytes = b"", tail: bool = True,
-                default_type: int = DEFAULT_TYPE, sensor_type: int | None = None) -> bytes:
-    """组一帧下发指令。mod 3 字节、bid 7 字节（短号自动补全）。"""
+                default_type: int = DEFAULT_TYPE, sensor_type: int | None = None,
+                broadcast: bool = False) -> bytes:
+    """组一帧下发指令。mod 3 字节、bid 7 字节（短号自动补全）。
+
+    broadcast=True：按协议把 RFM 地址信道改成 FF FF CH、主板 ID 改成 FF*7。
+    """
     mod = bytes(mod)
     if len(mod) != 3:
         raise ValueError("通讯号必须是 3 字节")
-    bid = normalize_board(bid, default_type=default_type, sensor_type=sensor_type)
+    if broadcast:
+        mod = broadcast_module(mod)
+        bid = b"\xff" * 7
+    else:
+        bid = normalize_board(bid, default_type=default_type, sensor_type=sensor_type)
     frame = mod + b"\x02" + mod + bid + bytes([cmd]) + bytes(params)
     return frame + FRAME_TAIL if tail else frame
 
 
 def build_command(mod: bytes, bid: bytes, cmd: int, params: bytes | None = None,
                   tail: bool = True, default_type: int = DEFAULT_TYPE,
-                  sensor_type: int | None = None) -> bytes:
+                  sensor_type: int | None = None, broadcast: bool = False) -> bytes:
     """按指令注册表组帧；params=None 时用该指令的默认参数（0x2C=本机时间）。"""
     if params is None:
         params = default_params_for(cmd)
+    if broadcast and cmd not in BROADCAST_CODES:
+        raise ValueError(f"指令 0x{cmd:02X} 不支持广播")
     return build_frame(mod, bid, cmd, params, tail=tail,
-                       default_type=default_type, sensor_type=sensor_type)
+                       default_type=default_type, sensor_type=sensor_type,
+                       broadcast=broadcast)
 
 
-def wake(mod: bytes, bid: bytes, sensor_type: int | None = None) -> bytes:
-    return build_frame(mod, bid, 0x18, sensor_type=sensor_type)
+def wake(mod: bytes, bid: bytes, sensor_type: int | None = None,
+         broadcast: bool = False) -> bytes:
+    return build_frame(mod, bid, 0x18, sensor_type=sensor_type, broadcast=broadcast)
 
 
 def sample(mod: bytes, bid: bytes, mode: int = 0x03, n: int = 0x02,
-           sensor_type: int | None = None) -> bytes:
-    return build_frame(mod, bid, 0x0A, bytes([mode & 0xFF, n & 0xFF]), sensor_type=sensor_type)
+           sensor_type: int | None = None, broadcast: bool = False) -> bytes:
+    return build_frame(mod, bid, 0x0A, bytes([mode & 0xFF, n & 0xFF]),
+                       sensor_type=sensor_type, broadcast=broadcast)
 
 
-def read_clock(mod: bytes, bid: bytes, sensor_type: int | None = None) -> bytes:
-    return build_frame(mod, bid, 0x2B, sensor_type=sensor_type)
+def read_clock(mod: bytes, bid: bytes, sensor_type: int | None = None,
+               broadcast: bool = False) -> bytes:
+    return build_frame(mod, bid, 0x2B, sensor_type=sensor_type, broadcast=broadcast)
 
 
-def set_clock(mod: bytes, bid: bytes, when, sensor_type: int | None = None) -> bytes:
+def set_clock(mod: bytes, bid: bytes, when, sensor_type: int | None = None,
+              broadcast: bool = False) -> bytes:
     """when 为 datetime，按 S M H W D MON Y（十进制位 BCD 形式，星期 1=周一）。"""
     params = _clock_params(when)
-    return build_frame(mod, bid, 0x2C, params, sensor_type=sensor_type)
+    return build_frame(mod, bid, 0x2C, params, sensor_type=sensor_type,
+                       broadcast=broadcast)
 
 
 # ---------------------------------------------------------------- 数据解析
@@ -484,6 +514,96 @@ def _bcd_time(raw: bytes) -> str:
 
     ms, s, mi, h, wd, d, mo, y = [dec(b) for b in raw[:8]]
     return f"20{y:02d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:{s:02d}.{ms * 10:03d}"
+
+
+_STORAGE_FREQ_MARKER = bytes((0x6A, 0x30, 0x31, 0x0A, 0x01, 0x02))
+_STORAGE_TEMP_MARKER = bytes((0x6A, 0x30, 0x31, 0x0A, 0x01, 0x01))
+
+
+def _storage_time(raw: bytes) -> tuple[dt.datetime, int, int] | None:
+    """0x36 存储记录里的 8 字节时间：ms(10ms), 秒, 分, 时, 星期, 日, 月, 年。"""
+    if len(raw) < 8:
+        return None
+    vals: list[int] = []
+    for b in raw[:8]:
+        hi, lo = b >> 4, b & 0x0F
+        if hi > 9 or lo > 9:
+            return None
+        vals.append(hi * 10 + lo)
+    ms, sec, minute, hour, dow, day, month, year = vals
+    if not (0 <= ms <= 99 and sec < 60 and minute < 60 and hour < 24
+            and 1 <= dow <= 7 and 1 <= day <= 31 and 1 <= month <= 12):
+        return None
+    try:
+        stamp = dt.datetime(2000 + year, month, day, hour, minute, sec, ms * 10_000)
+    except ValueError:
+        return None
+    return stamp, ms, dow
+
+
+def _storage_i16(hi: int, lo: int) -> int:
+    value = (hi << 8) | lo
+    return value - 65536 if value > 32767 else value
+
+
+def parse_storage36(stream: bytes) -> list[dict]:
+    """解析 0x36 按地址区间读回的存储镜像。
+
+    每条记录固定 40 字节，布局与 0x31 回传的 payload 一致：
+        8B 时间戳(BCD) + 16B 频率块 + 16B 温度块
+    频率块/温度块各自可能是正常帧（6 字节 marker + 8 字节数据 + 2 字节 CRC）
+    或软件填充的整块 0x45（该半帧读数无效）。镜像里还有空闲/头部字节，
+    所以逐字节扫描，找到完整的「时间戳 + 频率块 + 温度块」才算一条。
+    """
+    data = bytes(stream)
+    out: list[dict] = []
+    n = len(data)
+    if n < 40:
+        return out
+    time_limit = n - 40 + 1
+    off = 0
+    while off < time_limit:
+        ts_info = _storage_time(data[off:off + 8])
+        if ts_info is None:
+            off += 1
+            continue
+        freq = data[off + 8:off + 24]
+        temp = data[off + 24:off + 40]
+        f_mark = freq[:6] == _STORAGE_FREQ_MARKER
+        t_mark = temp[:6] == _STORAGE_TEMP_MARKER
+        f_fill = all(x == 0x45 for x in freq)
+        t_fill = all(x == 0x45 for x in temp)
+        if not ((f_mark or f_fill) and (t_mark or t_fill)):
+            off += 1
+            continue
+        if f_mark:
+            f: list[int | None] = [
+                _storage_i16(freq[6 + 2 * k], freq[7 + 2 * k]) for k in range(4)
+            ]
+        else:
+            f = [None] * 4
+        if t_mark:
+            t: list[float | None] = [
+                round(_storage_i16(temp[6 + 2 * k], temp[7 + 2 * k]) / 16.0, 2)
+                for k in range(4)
+            ]
+        else:
+            t = [None] * 4
+        if f_fill and t_fill:
+            flag = "all_filler"
+        elif f_fill:
+            flag = "freq_filler"
+        elif t_fill:
+            flag = "temp_filler"
+        else:
+            flag = ""
+        stamp, ms, dow = ts_info
+        out.append({
+            "ts": stamp, "ms": ms, "dow": dow, "offset": off,
+            "f": f, "t": t, "flag": flag,
+        })
+        off += 40
+    return out
 
 
 def _bcd(b: int) -> int:
@@ -847,7 +967,16 @@ def parse_reply(pkt: bytes) -> dict:
                        else f"读出 {fields['数据']}")
         else:
             summary = "读出（无数据）"
-    elif cmd in (0x29, 0x36):
+    elif cmd == 0x36:
+        if len(payload) >= 3:
+            addr = int.from_bytes(payload[:3], "big")
+            data = payload[3:]
+            fields["地址"] = f"0x{addr:06X}"
+            fields["长度"] = len(data)
+            summary = f"区间读 地址 0x{addr:06X}，{len(data)} 字节"
+        else:
+            summary = f"区间读数据 {payload.hex(' ').upper()}"
+    elif cmd == 0x29:
         if len(payload) >= 3:
             addr = payload[:3].hex().upper()
             data = payload[3:]

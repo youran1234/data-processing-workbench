@@ -168,14 +168,114 @@ def _records_from_reply(reply: dict, recv_time: dt.datetime | None = None) -> li
     return out
 
 
+class Storage36Decoder:
+    """把 0x36 按地址区间读回的 128 字节存储块还原成采样记录。
+
+    0x36 一条应答只带一个 128 字节镜像块（字节 19~21 是地址，22~149 是数据），
+    一条 40 字节记录经常会被块边界切开，所以要先按地址把相邻块拼起来，
+    再用 e22_proto.parse_storage36 扫描「时间戳 + 频率块 + 温度块」。
+    """
+
+    CHUNK_LEN = 128
+
+    def __init__(self):
+        self._chunks: dict[tuple[str, str], dict[int, bytes]] = {}
+        self._emitted: dict[tuple[str, str], set[str]] = {}
+
+    def reset(self) -> None:
+        self._chunks.clear()
+        self._emitted.clear()
+
+    def feed(self, pkt: bytes, stats: dict | None = None) -> list[dict]:
+        import e22_proto as ep
+        pkt = bytes(pkt)
+        if len(pkt) != 155 or pkt[18] != 0x36:
+            return []
+        full, short, module = board_of(pkt)
+        code = int(full[:2], 16) if len(full) >= 2 else None
+        if code not in ep.STRAIN_TYPES:
+            return []
+        addr = int.from_bytes(pkt[19:22], "big")
+        data = pkt[22:150]
+        key = (full, module)
+        chunks = self._chunks.setdefault(key, {})
+        chunks[addr] = data
+        if len(chunks) > 512:                  # 防止长期运行无限占内存
+            for a in sorted(chunks)[:-512]:
+                chunks.pop(a, None)
+
+        # 相邻（地址相差 128）的块拼成一个连续镜像；缺口保留 0xFF 让扫描越过缺口
+        addrs = sorted(chunks)
+        clusters: list[list[int]] = []
+        for a in addrs:
+            if clusters and a == clusters[-1][-1] + self.CHUNK_LEN:
+                clusters[-1].append(a)
+            else:
+                clusters.append([a])
+
+        type_name = ep.TYPE_NAMES.get(code, f"未知(0x{code:02X})")
+        emitted = self._emitted.setdefault(key, set())
+        out: list[dict] = []
+        for cl in clusters:
+            lo = cl[0]
+            hi = cl[-1] + self.CHUNK_LEN
+            buf = bytearray([0xFF]) * (hi - lo)
+            for a in cl:
+                buf[a - lo:a - lo + self.CHUNK_LEN] = chunks[a]
+            for item in ep.parse_storage36(bytes(buf)):
+                stamp = item["ts"]
+                stamp_key = stamp.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                if stamp_key in emitted:
+                    continue
+                emitted.add(stamp_key)
+                f = item["f"]
+                t = item["t"]
+                flag = item.get("flag") or ""
+                values: dict = {}
+                for k in range(4):
+                    values[f"频率CH{k + 1}"] = f[k]
+                    values[f"温度CH{k + 1}(℃)"] = t[k]
+                values["类型"] = type_name
+                if flag:
+                    values["数据说明"] = {
+                        "freq_filler": "频率块为0x45填充，频率无效",
+                        "temp_filler": "温度块为0x45填充，温度无效",
+                        "all_filler": "整条记录为0x45填充，读数无效",
+                    }.get(flag, flag)
+                out.append({
+                    "dev": short, "dev_full": full, "mod": module,
+                    "ts": stamp, "f": f, "t": t,
+                    "type_code": code, "type_name": type_name,
+                    "values": values,
+                })
+        if len(emitted) > 20000:
+            # 只保留最近 1 万条时间戳，避免长时间运行内存持续增长
+            for k in sorted(emitted)[:-10000]:
+                emitted.discard(k)
+        return out
+
+
+_DEFAULT_36_DECODER = Storage36Decoder()
+
+
 def decode_all(pkt: bytes, stats: dict | None = None,
-               recv_time: dt.datetime | None = None) -> tuple[dict | None, list[dict]]:
+               recv_time: dt.datetime | None = None,
+               decoder: Storage36Decoder | None = None) -> tuple[dict | None, list[dict]]:
     """解析一帧：返回 (应答信息或 None, 采集记录列表)。
 
     所有短帧先按设备应答帧解析（唤醒/休眠/读时钟/版本/16 进制/采集…）；
     旧式 155 字节块和旧式 64 字节应变帧仍走原来的代码路径。
     """
     pkt = bytes(pkt)
+    if len(pkt) == 155 and pkt[18] == 0x36:
+        # 0x36 是存储镜像区间读：返回的是数据块，同时也要保留回答记录
+        import e22_proto as ep
+        try:
+            reply = ep.parse_reply(pkt)
+        except Exception:                         # noqa: BLE001
+            reply = None
+        dec = decoder or _DEFAULT_36_DECODER
+        return reply, dec.feed(pkt, stats)
     if len(pkt) == 155:
         return None, decode_155(pkt, stats)
     if len(pkt) < 24:
@@ -198,9 +298,10 @@ def decode_all(pkt: bytes, stats: dict | None = None,
 
 
 def decode_packet(pkt: bytes, stats: dict | None = None,
-                  recv_time: dt.datetime | None = None) -> list[dict]:
+                  recv_time: dt.datetime | None = None,
+                  decoder: Storage36Decoder | None = None) -> list[dict]:
     """兼容旧接口：解析一帧，返回采集记录（指令应答不会当成采集数据）。"""
-    _reply, recs = decode_all(pkt, stats, recv_time=recv_time)
+    _reply, recs = decode_all(pkt, stats, recv_time=recv_time, decoder=decoder)
     return recs
 
 
@@ -213,7 +314,7 @@ def decode_155(pkt: bytes, stats: dict | None = None) -> list[dict]:
     out = []
     full, short, module = board_of(pkt)
     import e22_proto as ep
-    code = full[0] if len(full) == 7 else None
+    code = int(full[:2], 16) if len(full) >= 2 else None
     type_name = ep.TYPE_NAMES.get(code, f"未知(0x{code:02X})") if code is not None else ""
     data = pkt[22:150]
     for off in range(0, len(data) - 39, 40):
@@ -550,6 +651,7 @@ class SerialWorker(threading.Thread):
         self.tx_total = 0
         self._warned: set[tuple[str, str]] = set()
         self._decode_err_logged = 0
+        self._storage36 = Storage36Decoder()
 
     def _event(self, level: str, category: str, event: str, message: str,
                detail="", **ctx) -> None:
@@ -645,7 +747,8 @@ class SerialWorker(threading.Thread):
                     for pkt in split_frames(buf, stats):
                         recv_now = dt.datetime.now()
                         try:
-                            reply, recs = decode_all(pkt, stats, recv_time=recv_now)
+                            reply, recs = decode_all(pkt, stats, recv_time=recv_now,
+                                                     decoder=self._storage36)
                         except Exception as exc:   # noqa: BLE001
                             self.rec.bad += 1
                             self.rec.dump_bad_frame(pkt)
@@ -1109,4 +1212,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

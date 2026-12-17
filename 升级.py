@@ -23,6 +23,8 @@ PROGRAM_ENTRIES = {APP_EXE, "_internal"}
 PROTECTED = {"数据库", "数据", "事件日志", "输出", "升级缓存",
              "ai_config.json", "upgrade_config.json", "安装信息.txt"}
 GITHUB_API = "https://api.github.com/repos/{repo}/releases/latest"
+# 仓库地址写在底层，界面不暴露，避免用户填错或误改
+DEFAULT_REPO = "youran1234/vibrating-wire-workbench"
 
 CFG_NAME = "upgrade_config.json"
 
@@ -63,8 +65,8 @@ def is_newer(remote: str, local: str) -> bool:
     return a > b
 
 
-def fetch_latest_release(repo: str, timeout: int = 20) -> dict:
-    repo = repo.strip().strip("/")
+def fetch_latest_release(repo: str | None = None, timeout: int = 20) -> dict:
+    repo = (repo or DEFAULT_REPO).strip().strip("/")
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise ValueError("仓库名要写成 owner/repo")
     req = urllib.request.Request(
