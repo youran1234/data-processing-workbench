@@ -24,6 +24,7 @@ import datetime as dt
 import json
 import os
 import platform
+import re
 import sys
 import threading
 import traceback
@@ -85,6 +86,48 @@ def redact(obj: Any) -> Any:
     if isinstance(obj, list):
         return [redact(v) for v in obj]
     return obj
+
+
+_IMPORT_SUBDIR = "导入"
+_LEGACY_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s{2,}(\S+)\s+(.*)$")
+
+
+def _parse_time_text(value: Any) -> dt.datetime | None:
+    """把日志里的时间文本解析成带时区 datetime（无时区按本机时区）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        t = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        t = None
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
+                    "%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S"):
+            try:
+                t = dt.datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        if t is None:
+            return None
+    if t.tzinfo is None:
+        t = t.astimezone()
+    return t
+
+
+def _event_key(rec: dict) -> tuple:
+    """导入去重键：同一条事件（忽略序号/来源 ctx）。"""
+    detail = rec.get("detail", "")
+    try:
+        detail_s = json.dumps(detail, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:                              # noqa: BLE001
+        detail_s = str(detail)
+    return (str(rec.get("time", "")), str(rec.get("level", "")),
+            str(rec.get("category", "")), str(rec.get("event", "")),
+            str(rec.get("message", "")), detail_s)
 
 
 class EventLogger:
@@ -291,20 +334,29 @@ class EventLogger:
 
 
     # ------------------------------------------------------------ 历史日志（v1.38）
+    @property
+    def import_dir(self) -> Path:
+        """导入的旧日志存放目录：<log_dir>/导入/。"""
+        return self.log_dir / _IMPORT_SUBDIR
+
     def list_log_days(self) -> list[tuple[str, Path]]:
-        """列出日志目录里已有的 events_YYYYMMDD.jsonl，升序返回 [(YYYYMMDD, 路径)]。"""
+        """列出原有 events_YYYYMMDD.jsonl 和「导入」目录里的历史日志，升序返回 [(YYYYMMDD, 路径)]。"""
         days: list[tuple[str, Path]] = []
         try:
             for p in sorted(self.log_dir.glob("events_*.jsonl")):
                 if p.is_file():
                     days.append((p.stem.split("_", 1)[-1], p))
+            if self.import_dir.is_dir():
+                for p in sorted(self.import_dir.glob("events_*.jsonl")):
+                    if p.is_file():
+                        days.append((p.stem.split("_", 1)[-1], p))
         except Exception:                          # noqa: BLE001
             pass
         return days
 
     @staticmethod
     def load_day_file(path: str | os.PathLike, limit: int = 20000) -> list[dict]:
-        """读历史某天的 events_YYYYMMDD.jsonl，返回记录列表（时间升序，超限取尾部）。"""
+        """读历史某天的 events_YYYYMMDD.jsonl，返回记录列表（超限取尾部）。"""
         recs: list[dict] = []
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -321,6 +373,187 @@ class EventLogger:
         if limit and len(recs) > limit:
             recs = recs[-limit:]
         return recs
+
+    # ------------------------------------------------------------ 导入旧日志（v1.39）
+    @staticmethod
+    def _legacy_raw_to_record(match: re.Match, source: str) -> dict | None:
+        date_s, time_s, frac, kind, text = match.groups()
+        ts = f"{date_s}T{time_s}" + (f".{frac}" if frac else "")
+        t = _parse_time_text(ts)
+        if t is None:
+            return None
+        kind_raw = kind.strip()
+        k = kind_raw.lower()
+        if k == "rx":
+            level, category, event = "DEBUG", "serial", "serial.rx"
+            message = f"RX {text[:160]}{'…' if len(text) > 160 else ''}"
+            detail = text
+        elif k == "tx":
+            level, category, event = "DEBUG", "serial", "serial.tx"
+            message = f"TX {text[:160]}{'…' if len(text) > 160 else ''}"
+            detail = text
+        elif k == "reply":
+            level, category, event = "DEBUG", "reply", "reply.imported"
+            message, detail = text, ""
+        elif k == "info":
+            level, category, event = "INFO", "app", "legacy.info"
+            message, detail = text, ""
+        elif k in ("warn", "warning"):
+            level, category, event = "WARNING", "app", "legacy.warning"
+            message, detail = text, ""
+        elif k in ("err", "error"):
+            level, category, event = "ERROR", "app", "legacy.error"
+            message, detail = text, ""
+        else:
+            level, category, event = "INFO", "app", f"legacy.{k or 'line'}"
+            message, detail = (f"{kind_raw} {text}".strip() if kind_raw else text), ""
+        return {
+            "time": t.isoformat(timespec="milliseconds"),
+            "level": level, "category": category, "event": event,
+            "message": message,
+            "detail": detail if detail != "" else "",
+            "ctx": {"imported": True, "source": source},
+        }
+
+    @staticmethod
+    def _normalize_event_record(obj: dict, source: str) -> dict | None:
+        if not isinstance(obj, dict):
+            return None
+        t = _parse_time_text(obj.get("time") or obj.get("t") or obj.get("timestamp"))
+        if t is None:
+            return None
+        detail = obj.get("detail", obj.get("info", ""))
+        ctx = obj.get("ctx") if isinstance(obj.get("ctx"), dict) else {}
+        ctx = dict(ctx)
+        ctx.setdefault("imported", True)
+        ctx.setdefault("source", source)
+        return {
+            "time": t.isoformat(timespec="milliseconds"),
+            "level": normalize_level(obj.get("level", "INFO")),
+            "category": str(obj.get("category") or obj.get("cat") or "app"),
+            "event": str(obj.get("event") or obj.get("name") or "event"),
+            "message": str(obj.get("message") or obj.get("msg") or ""),
+            "detail": _jsonable(detail) if detail != "" else "",
+            "ctx": _jsonable(ctx),
+        }
+
+    @classmethod
+    def _read_import_file(cls, path: Path) -> tuple[list[dict], int]:
+        """解析一个旧日志/事件日志/事件包，返回 (记录列表, 无法解析行数)。"""
+        suffix = path.suffix.lower()
+        source = path.name
+        if suffix == ".zip":
+            with zipfile.ZipFile(path) as zf:
+                members = [n for n in zf.namelist() if n.lower().endswith("events.jsonl")]
+                if not members:
+                    raise ValueError("事件包里没有 events.jsonl")
+                text = zf.read(members[0]).decode("utf-8", errors="replace")
+            mode = "jsonl"
+        else:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+            mode = "jsonl" if (suffix == ".jsonl" or first.startswith("{")) else "raw"
+        recs: list[dict] = []
+        skipped = 0
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if mode == "jsonl":
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    skipped += 1
+                    continue
+                rec = cls._normalize_event_record(obj, source)
+            else:
+                m = _LEGACY_LINE_RE.match(raw_line.rstrip("\r\n"))
+                rec = cls._legacy_raw_to_record(m, source) if m else None
+            if rec is None:
+                skipped += 1
+                continue
+            recs.append(rec)
+        return recs, skipped
+
+    def import_log_files(self, paths: Iterable[str | os.PathLike],
+                         *, progress: Callable[[int, int, Path], None] | None = None) -> dict:
+        """导入之前日志到 <log_dir>/导入/events_YYYYMMDD.jsonl（按事件去重、按天合并）。"""
+        files: list[Path] = []
+        seen_paths: set[Path] = set()
+        for raw in paths:
+            p = Path(raw)
+            if p.is_dir():
+                for pat in ("events_*.jsonl", "events.jsonl", "收发_*.log", "*.log"):
+                    for q in sorted(p.glob(pat)):
+                        if q.is_file():
+                            rq = q.resolve()
+                            if rq not in seen_paths:
+                                seen_paths.add(rq)
+                                files.append(q)
+            elif p.is_file():
+                rp = p.resolve()
+                if rp not in seen_paths:
+                    seen_paths.add(rp)
+                    files.append(p)
+        parsed: list[dict] = []
+        errors: list[dict] = []
+        skipped = 0
+        for idx, f in enumerate(files, 1):
+            try:
+                recs, bad = self._read_import_file(f)
+            except Exception as exc:               # noqa: BLE001
+                errors.append({"file": str(f), "error": str(exc)})
+            else:
+                parsed.extend(recs)
+                skipped += bad
+            if progress:
+                try:
+                    progress(idx, len(files), f)
+                except Exception:                  # noqa: BLE001
+                    pass
+        by_day: dict[str, list[dict]] = {}
+        for rec in parsed:
+            t = _parse_time_text(rec.get("time"))
+            if t is None:
+                skipped += 1
+                continue
+            by_day.setdefault(t.strftime("%Y%m%d"), []).append(rec)
+        added_total = 0
+        dup_total = 0
+        days: dict[str, int] = {}
+        target = self.import_dir
+        target.mkdir(parents=True, exist_ok=True)
+        epoch = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+        for day, new_recs in sorted(by_day.items()):
+            out_file = target / f"events_{day}.jsonl"
+            existing = [r for r in self.load_day_file(out_file, limit=0) if isinstance(r, dict)] \
+                if out_file.is_file() else []
+            keys = {_event_key(r) for r in existing}
+            merged = list(existing)
+            added = 0
+            for rec in new_recs:
+                k = _event_key(rec)
+                if k in keys:
+                    dup_total += 1
+                    continue
+                keys.add(k)
+                merged.append(rec)
+                added += 1
+            days[day] = added
+            if not added:
+                continue
+            merged.sort(key=lambda r: _parse_time_text(r.get("time")) or epoch)
+            for i, rec in enumerate(merged, 1):
+                rec["seq"] = i
+            tmp_path = out_file.with_name(out_file.name + ".tmp")
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                for rec in merged:
+                    fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            os.replace(tmp_path, out_file)
+            added_total += added
+        return {"files": len(files), "records": len(parsed), "added": added_total,
+                "duplicate": dup_total, "skipped": skipped, "days": days,
+                "errors": errors, "target": str(target)}
 
 
 _GLOBAL: EventLogger | None = None

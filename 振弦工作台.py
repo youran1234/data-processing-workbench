@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.38 · 2026-12-18"
+APP_VERSION = "v1.39 · 2026-12-18"
 
 import pandas as pd  # noqa: E402
 
@@ -6305,10 +6305,11 @@ class LogTab(ttk.Frame):
         top.pack(fill="x", padx=10, pady=(10, 6))
         tk.Label(top, text="日期", bg=CARD, fg=SUB, font=UI).pack(side="left")
         self.var_day = tk.StringVar(value="今天（实时）")
-        self.cb_day = ttk.Combobox(top, textvariable=self.var_day, state="readonly", width=26)
+        self.cb_day = ttk.Combobox(top, textvariable=self.var_day, state="readonly", width=18)
         self.cb_day.pack(side="left", padx=(4, 10))
         self.cb_day.bind("<<ComboboxSelected>>", lambda _e: self._on_day_changed())
         self._day_path = None
+        self._day_map: dict[str, Path] = {}
         self._refresh_days()
         tk.Label(top, text="级别", bg=CARD, fg=SUB, font=UI).pack(side="left")
         self.var_level = tk.StringVar(value="全部 (DEBUG+)")
@@ -6331,6 +6332,7 @@ class LogTab(ttk.Frame):
         ent.bind("<Return>", lambda _e: self.refresh())
         self.var_search.trace_add("write", lambda *_: self._schedule_reload())
         ttk.Button(top, text="刷新", command=self.refresh).pack(side="left")
+        ttk.Button(top, text="导入旧日志…", command=self.import_logs).pack(side="left", padx=(6, 0))
         ttk.Button(top, text="复制当前列表", command=self.copy_filtered).pack(side="left", padx=6)
         ttk.Button(top, text="复制诊断摘要（发 AI）", command=self.copy_for_ai).pack(side="left")
         ttk.Button(top, text="导出事件包…", command=self.export_bundle).pack(side="left", padx=6)
@@ -6374,8 +6376,9 @@ class LogTab(ttk.Frame):
         bottom = tk.Frame(self, bg=CARD)
         bottom.pack(fill="x", padx=10, pady=(0, 8))
         ttk.Button(bottom, text="复制选中记录", command=self.copy_selected).pack(side="left")
-        tk.Label(bottom, text="日志按天写入 事件日志\\events_YYYYMMDD.jsonl，右上角「日期」可回看以往任何一天的日志；"
-                              "「导出事件包」含事件 + 现场状态 + 最近收发原始日志，可直接发给 AI 排查。",
+        tk.Label(bottom, text="日志按天写入 事件日志\\events_YYYYMMDD.jsonl；「日期」可回看历史/导入日志；"
+                              "「导入旧日志…」支持旧版 收发_*.log / events_*.jsonl / 事件包 *.zip；"
+                              "「导出事件包」含事件 + 现场状态 + 原始日志。",
                  bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=10)
 
         EVENT_LOG.subscribe(self._on_event)
@@ -6412,26 +6415,30 @@ class LogTab(ttk.Frame):
                 pass
         self._reload_job = self.after(350, self.refresh)
 
-    # ---------------------------------------------------------------- 历史日期（v1.38）
+    # ---------------------------------------------------------------- 历史日期（v1.38 / 导入 v1.39）
     def _refresh_days(self) -> None:
         days = EVENT_LOG.list_log_days()
         labels = ["今天（实时）"]
-        for day, _p in days:
-            labels.append(f"{day[:4]}-{day[4:6]}-{day[6:8]}（events_{day}.jsonl）")
+        self._day_map = {}
+        for day, p in days:
+            pretty = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+            if p.parent == EVENT_LOG.log_dir:
+                label = f"{pretty}（历史）"
+            else:
+                label = f"{pretty}（导入）"
+            self._day_map[label] = p
+            labels.append(label)
         cur = self.var_day.get()
         self.cb_day.configure(values=labels)
         if cur not in labels:
             self.var_day.set("今天（实时）")
             self._day_path = None
+        elif cur != "今天（实时）":
+            self._day_path = self._day_map.get(cur)
 
     def _on_day_changed(self) -> None:
         label = self.var_day.get()
-        self._day_path = None
-        if label != "今天（实时）":
-            for day, p in EVENT_LOG.list_log_days():
-                if f"（events_{day}.jsonl）" in label:
-                    self._day_path = p
-                    break
+        self._day_path = None if label == "今天（实时）" else self._day_map.get(label)
         self.refresh()
 
     def _source_events(self) -> list[dict]:
@@ -6469,8 +6476,10 @@ class LogTab(ttk.Frame):
         self._last_sig = sig
         self.tree.delete(*self.tree.get_children())
         self._records = {}
-        for rec in events:
-            iid = str(rec.get("seq", len(self._records) + 1))
+        last_iid = ""
+        for idx, rec in enumerate(events):
+            # v1.39：历史文件里同一天可能有多次启动、seq 重复，iid 用行号保证唯一
+            iid = f"rec_{idx}"
             self._records[iid] = rec
             t = str(rec.get("time", ""))
             t_show = t[11:23] if len(t) >= 23 else t
@@ -6480,8 +6489,9 @@ class LogTab(ttk.Frame):
             self.tree.insert("", "end", iid=iid, tags=(lvl,),
                              values=(t_show, lvl, rec.get("category", ""),
                                      rec.get("event", ""), rec.get("message", "")))
-        if events:
-            self.tree.see(str(events[-1].get("seq", "")))
+            last_iid = iid
+        if last_iid:
+            self.tree.see(last_iid)
         err = EVENT_LOG.write_error
         if self._day_path is None:
             src_txt = f"显示 {len(events)} / 内存缓存 {len(self._all_events)} 条事件"
@@ -6592,6 +6602,66 @@ class LogTab(ttk.Frame):
         messagebox.showinfo("导出成功", f"事件包已保存：\n{out}\n\n"
                                        "里面包含 events.jsonl / events_readable.txt / "
                                        "context.json / system.json / raw_tail.log，可直接发给 AI。")
+
+    def import_logs(self) -> None:
+        """v1.39：导入之前日志（旧版 收发_*.log / events_*.jsonl / 事件包 *.zip）。"""
+        initdir = APP_DIR / "输出"
+        if not initdir.is_dir():
+            initdir = APP_DIR / "事件日志"
+        if not initdir.is_dir():
+            initdir = APP_DIR
+        paths = filedialog.askopenfilenames(
+            title="导入之前日志（可多选：旧版 收发_*.log / 事件日志 *.jsonl / 事件包 *.zip）",
+            initialdir=str(initdir),
+            filetypes=[("日志文件 (*.log *.jsonl *.zip)", "*.log *.jsonl *.zip"),
+                       ("旧版收发日志 (*.log)", "*.log"),
+                       ("事件日志 (*.jsonl)", "*.jsonl"),
+                       ("事件包 (*.zip)", "*.zip"),
+                       ("所有文件", "*.*")])
+        if not paths:
+            return
+        self.app.say(f"正在导入 {len(paths)} 个日志文件…")
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            res = EVENT_LOG.import_log_files(paths)
+        except Exception as exc:                        # noqa: BLE001
+            self.app.log_event("ERROR", "log", "log.import_failed",
+                               f"导入旧日志失败：{exc}", traceback.format_exc())
+            messagebox.showerror("导入失败", str(exc))
+            return
+        finally:
+            self.configure(cursor="")
+        self._refresh_days()
+        added_days = sorted(d for d, n in res.get("days", {}).items() if n)
+        if added_days:
+            latest = added_days[-1]
+            for label, p in self._day_map.items():
+                if p.parent == EVENT_LOG.import_dir and p.name == f"events_{latest}.jsonl":
+                    self.var_day.set(label)
+                    self._day_path = p
+                    break
+        self.refresh()
+        self.app.log_event("INFO", "log", "log.imported",
+                           f"导入之前日志：{res['files']} 个文件，新增 {res['added']} 条",
+                           {"files": [Path(p).name for p in paths], "added": res["added"],
+                            "duplicate": res["duplicate"], "skipped": res["skipped"],
+                            "days": res["days"], "errors": res["errors"],
+                            "target": res["target"]})
+        lines = [
+            f"处理 {res['files']} 个文件，解析 {res['records']} 条事件。",
+            f"新增 {res['added']} 条，重复跳过 {res['duplicate']} 条，"
+            f"无法解析/跳过行 {res['skipped']}。",
+        ]
+        if added_days:
+            lines.append("新增日期：" + "、".join(
+                f"{d[:4]}-{d[4:6]}-{d[6:8]}（{res['days'][d]} 条）" for d in added_days))
+            lines.append("已保存到 事件日志\\导入\\，可在上方「日期」下拉选带「导入」的日期查看。")
+        if res["errors"]:
+            lines.append("以下文件读取失败：")
+            for err in res["errors"][:5]:
+                lines.append(f"  {Path(err['file']).name}：{err['error']}")
+        messagebox.showinfo("导入日志", "\n".join(lines))
 
     def open_log_dir(self) -> None:
         try:
