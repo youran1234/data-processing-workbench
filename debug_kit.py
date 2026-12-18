@@ -116,32 +116,144 @@ def save_home_buttons(path: Path, items: list[dict]) -> None:
     _save_json(path, items)
 
 
-DEFAULT_TIMER_CFG: dict = {"sensor": "", "board": "", "module": "",
-                           "return": True, "save": True, "n": "10",
+DEFAULT_TIMER_CFG: dict = {"sensor": "", "return": True, "save": True, "n": "10",
                            "unit": "分钟", "offset": "2", "count": "1",
                            "freq": "", "sent_at": ""}
 
+_TIMER_KEYS = set(DEFAULT_TIMER_CFG)
 
-def load_timer_cfg(path: Path) -> dict:
-    """定时采集设置（单份，按 传感器+板号 匹配则自动套用；发送成功后回写）。"""
+
+def _cfg_key(sensor_code) -> str:
+    """板类型 → 两位大写类型码（例 04）；解析不了返回空串。"""
+    try:
+        return f"{int(sensor_code):02X}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def load_timer_cfg(path: Path, sensor_code=None) -> dict:
+    """取某板类型上次的定时采集设置（v1.37：按类型保存，同类型所有板共用）。
+
+    兼容 v1.34 的单份旧格式：文件还是 {sensor, board, ...} 时，
+    仅当旧记录的类型码与查询类型一致才返回，否则回退默认值。
+    """
     out = dict(DEFAULT_TIMER_CFG)
+    key = _cfg_key(sensor_code)
     try:
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                for k in DEFAULT_TIMER_CFG:
-                    if k in data:
-                        out[k] = data[k]
+                picked = None
+                if key and isinstance(data.get(key), dict):
+                    picked = data[key]
+                elif isinstance(data.get("return"), bool) or "n" in data:
+                    # v1.34 旧格式：单份 dict，sensor 匹配才当作该类型的历史配置
+                    if not key or str(data.get("sensor") or "").upper() == key:
+                        picked = data
+                if isinstance(picked, dict):
+                    for k in _TIMER_KEYS:
+                        if k in picked:
+                            out[k] = picked[k]
+    except Exception:
+        pass
+    if key:
+        out["sensor"] = key
+    return out
+
+
+def save_timer_cfg(path: Path, sensor_code, cfg: dict) -> None:
+    """按板类型写回定时采集设置：文件 = {"04": {…}, "09": {…}, …}。"""
+    key = _cfg_key(sensor_code) or str(cfg.get("sensor") or "").upper()[:2] or "00"
+    merged = dict(DEFAULT_TIMER_CFG)
+    merged.update({k: v for k, v in (cfg or {}).items() if k in _TIMER_KEYS})
+    merged["sensor"] = key
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data[key] = merged
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+DEFAULT_FTEST_CFG: dict = {"timeout_s": 5.0, "interval_ms": 150, "broadcast": False}
+
+_FTEST_KEYS = set(DEFAULT_FTEST_CFG)
+
+
+def load_ftest_map(path: Path) -> dict:
+    """功能测试配置全表：{类型码: {timeout_s, interval_ms, broadcast}}。"""
+    out: dict = {}
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and len(k) == 2 and isinstance(v, dict):
+                        out[k.upper()] = {fk: v[fk] for fk in _FTEST_KEYS if fk in v}
     except Exception:
         pass
     return out
 
 
-def save_timer_cfg(path: Path, cfg: dict) -> None:
-    merged = dict(DEFAULT_TIMER_CFG)
-    merged.update({k: v for k, v in (cfg or {}).items() if k in DEFAULT_TIMER_CFG})
+def save_ftest_map(path: Path, m: dict) -> None:
+    """写回功能测试配置全表（对每个类型做类型强转与钳制）。"""
+    data: dict = {}
+    for k, v in (m or {}).items():
+        key = _cfg_key(k) or str(k).upper()[:2]
+        if not key:
+            continue
+        merged = dict(DEFAULT_FTEST_CFG)
+        for fk in _FTEST_KEYS:
+            if fk in (v or {}):
+                try:
+                    if fk == "timeout_s":
+                        merged[fk] = max(0.5, float(v[fk]))
+                    elif fk == "interval_ms":
+                        merged[fk] = max(0, min(60000, int(v[fk])))
+                    else:
+                        merged[fk] = bool(v[fk])
+                except (TypeError, ValueError):
+                    pass
+        data[key] = merged
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_ftest_cfg(path: Path, sensor_code=None) -> dict:
+    """某板类型上次的功能测试设置（检测超时秒 / 步间发送间隔 ms / 广播模式）。"""
+    out = dict(DEFAULT_FTEST_CFG)
+    key = _cfg_key(sensor_code)
+    try:
+        if path.exists() and key:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get(key), dict):
+                for fk in _FTEST_KEYS:
+                    if fk in data[key]:
+                        out[fk] = data[key][fk]
+    except Exception:
+        pass
+    try:
+        out["timeout_s"] = max(0.5, float(out["timeout_s"]))
+        out["interval_ms"] = max(0, min(60000, int(out["interval_ms"])))
+        out["broadcast"] = bool(out["broadcast"])
+    except (TypeError, ValueError):
+        out = dict(DEFAULT_FTEST_CFG)
+    return out
+
+
+def save_ftest_cfg(path: Path, sensor_code, cfg: dict) -> None:
+    """把某板类型本次功能测试用到的设置写回（对话框点「开始测试」时调用）。"""
+    m = load_ftest_map(path)
+    key = _cfg_key(sensor_code) or "00"
+    merged = dict(DEFAULT_FTEST_CFG)
+    for fk in _FTEST_KEYS:
+        if fk in (cfg or {}):
+            merged[fk] = cfg[fk]
+    m[key] = merged
+    save_ftest_map(path, m)
 
 
 DEFAULT_DISPLAY_CFG: dict = {"win_min": 5, "win_max": 180}

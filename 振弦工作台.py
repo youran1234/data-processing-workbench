@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.36 · 2026-12-17"
+APP_VERSION = "v1.37 · 2026-12-18"
 
 import pandas as pd  # noqa: E402
 
@@ -3402,8 +3402,9 @@ class TimerDialog(tk.Toplevel):
         else:
             self.var_freq = tk.StringVar(value="1000" if self.sensor == 0x02 else "")
 
-        # v1.34：打开时自动套用上次保存的定时设置（传感器+板号都匹配才生效）
-        self._timer_cfg = dk.load_timer_cfg(APP_DIR / "配置" / "定时采集.json")
+        # v1.37：打开时自动套用该板类型上次保存的定时设置（同类型所有板共用）
+        self._timer_cfg = dk.load_timer_cfg(APP_DIR / "配置" / "定时采集.json",
+                                            self.sensor)
         self._apply_timer_cfg()
 
         wrap = tk.Frame(self, bg=BG, padx=18, pady=14)
@@ -3628,14 +3629,8 @@ class TimerDialog(tk.Toplevel):
     # -------------------------------------------------- v1.34 定时设置持久化
     def _apply_timer_cfg(self) -> None:
         cfg = self._timer_cfg
-        # 传感器 + 板号都匹配才套用（板号比较用 hex 串，避免 fromhex 抛错）
-        saved_board = str(cfg.get("board") or "").upper().replace(" ", "")
-        cur_board = self.board.hex().upper() if self.board else ""
-        board_ok = bool(saved_board and saved_board == cur_board)
-        sensor_ok = bool(self.sensor and str(cfg.get("sensor") or "").upper()
-                         == f"{self.sensor:02X}")
-        if not (board_ok and sensor_ok):
-            return
+        # v1.37：按板类型保存/套用（同类型所有板共用一份），不再要求板号匹配
+        had = bool(str(cfg.get("sent_at") or "").strip())
         try:
             self.var_return.set(bool(cfg.get("return", True)))
             self.var_save.set(bool(cfg.get("save", True)))
@@ -3650,7 +3645,9 @@ class TimerDialog(tk.Toplevel):
             freq = str(cfg.get("freq") or "")
             if self.sensor in ep.TIMER_SPECIAL_TYPES and freq:
                 self.var_freq.set(freq)
-            self.monitor.log("info", "定时采集：已套用上次保存的设置（配置\\定时采集.json）")
+            if had:
+                self.monitor.log("info", "定时采集：已套用类型 "
+                                 f"{self.sensor:02X} 上次保存的设置（配置\\定时采集.json）")
         except Exception:                          # noqa: BLE001
             pass
 
@@ -3658,8 +3655,6 @@ class TimerDialog(tk.Toplevel):
         cfg = dict(dk.DEFAULT_TIMER_CFG)
         cfg.update({
             "sensor": f"{self.sensor:02X}" if self.sensor else "",
-            "board": self.board.hex().upper() if self.board else "",
-            "module": self.module.hex().upper() if self.module else "",
             "return": bool(mode & 0x01), "save": bool(mode & 0x02),
             "n": self.var_n.get(), "unit": self.var_unit.get(),
             "offset": self.var_offset.get(), "count": self.var_count.get(),
@@ -3667,8 +3662,10 @@ class TimerDialog(tk.Toplevel):
             "sent_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         })
         try:
-            dk.save_timer_cfg(APP_DIR / "配置" / "定时采集.json", cfg)
-            self.monitor.log("info", "定时采集设置已保存（下次打开自动套用）")
+            dk.save_timer_cfg(APP_DIR / "配置" / "定时采集.json",
+                              f"{self.sensor:02X}" if self.sensor else "00", cfg)
+            self.monitor.log("info", "定时采集设置已保存（类型 "
+                             f"{self.sensor:02X}，下次打开自动套用）")
         except Exception as exc:                   # noqa: BLE001
             self.monitor.log("warn", f"定时采集设置保存失败：{exc}")
 
@@ -3696,8 +3693,11 @@ class TestDialog(tk.Toplevel):
         self.transient(master)
         self.grab_set()
 
-        self.var_timeout = tk.DoubleVar(value=5.0)
-        self.var_broadcast = tk.BooleanVar(value=bool(monitor_tab.var_broadcast.get()))
+        # v1.37：检测超时 / 发送间隔 / 广播 按板类型记忆（同类型所有板共用一份）
+        self._ftest_cfg = dk.load_ftest_cfg(APP_DIR / "配置" / "功能测试.json", self.sensor)
+        self.var_timeout = tk.DoubleVar(value=float(self._ftest_cfg.get("timeout_s", 5.0)))
+        self.var_interval = tk.StringVar(value=str(self._ftest_cfg.get("interval_ms", 150)))
+        self.var_broadcast = tk.BooleanVar(value=bool(self._ftest_cfg.get("broadcast", False)))
         self._checkboxes: list[tuple[str, tk.BooleanVar]] = []
 
         wrap = tk.Frame(self, bg=BG, padx=16, pady=12)
@@ -3739,11 +3739,17 @@ class TestDialog(tk.Toplevel):
 
         row_cfg = tk.Frame(wrap, bg=BG)
         row_cfg.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        tk.Label(row_cfg, text="检测超时", bg=BG, fg=INK, font=UI).pack(side="left")
         ttk.Combobox(row_cfg, textvariable=self.var_timeout,
-                     values=[3.0, 5.0, 10.0, 30.0], width=6,
-                     state="readonly").pack(side="left")
-        tk.Label(row_cfg, text="秒/步 超时", bg=BG, fg=SUB, font=UI).pack(
-            side="left", padx=4)
+                     values=[1.0, 2.0, 3.0, 5.0, 10.0, 30.0], width=6).pack(side="left",
+                                                                           padx=(4, 0))
+        tk.Label(row_cfg, text="秒/步", bg=BG, fg=SUB, font=UI).pack(side="left", padx=2)
+        tk.Label(row_cfg, text="发送间隔", bg=BG, fg=INK, font=UI).pack(
+            side="left", padx=(16, 0))
+        tk.Entry(row_cfg, textvariable=self.var_interval, width=7).pack(
+            side="left", padx=(4, 0))
+        tk.Label(row_cfg, text="ms（两条指令之间，0=紧接着发）", bg=BG, fg=SUB,
+                 font=UI).pack(side="left", padx=2)
         tk.Checkbutton(row_cfg, text="广播模式", variable=self.var_broadcast,
                        bg=BG, activebackground=BG, selectcolor=BG,
                        font=UI).pack(side="left", padx=(16, 0))
@@ -3799,6 +3805,27 @@ class TestDialog(tk.Toplevel):
                                    "先点右上角「开始采集」打开串口，再跑功能测试。",
                                    parent=self)
             return
+        try:
+            timeout_s = float(self.var_timeout.get())
+            if timeout_s <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            messagebox.showwarning("参数有误", "检测超时要填大于 0 的秒数。", parent=self)
+            return
+        try:
+            interval_ms = int(str(self.var_interval.get()).strip() or "0")
+        except ValueError:
+            interval_ms = -1
+        if not (0 <= interval_ms <= 60000):
+            messagebox.showwarning("参数有误", "发送间隔要填 0~60000 的毫秒数。", parent=self)
+            return
+        # v1.37：本次用到的 检测超时/发送间隔/广播 按板类型保存（下次打开即上次配置）
+        try:
+            dk.save_ftest_cfg(APP_DIR / "配置" / "功能测试.json", self.sensor,
+                              {"timeout_s": timeout_s, "interval_ms": interval_ms,
+                               "broadcast": bool(self.var_broadcast.get())})
+        except Exception as exc:                 # noqa: BLE001
+            self._print(f"（功能测试配置保存失败：{exc}）")
         selected = [k for k, v in self._checkboxes if v.get()]
         if "wake" not in selected:
             selected.insert(0, "wake")
@@ -3822,15 +3849,14 @@ class TestDialog(tk.Toplevel):
         if not steps:
             self._print("没有可用的测试步骤。")
             return
-        self._print(f"共 {len(steps)} 步，开始测试…（每步 {self.var_timeout.get():g} 秒超时，"
-                    f"步间间隔按 设置 → 命令间隔）")
+        self._print(f"共 {len(steps)} 步，开始测试…（检测超时 {timeout_s:g} 秒/步，"
+                    f"发送间隔 {interval_ms} ms）")
         transport = LiveTransport(self, self.module, self.board, self.sensor,
                                   self.var_broadcast.get())
-        intv = dk.load_cmd_intervals(APP_DIR / "配置" / "命令间隔.json")
         runner = ft.TestRunner(steps, transport,
-                               timeout=float(self.var_timeout.get()),
+                               timeout=timeout_s,
                                on_step=self._on_step, on_done=self._on_done,
-                               interval_ms=lambda code: dk.cmd_interval_ms(intv, code))
+                               interval_ms=lambda code: interval_ms)
         self._runner = runner
         try:
             self.monitor.app.log_event("INFO", "serial", "test.run",
@@ -4139,7 +4165,8 @@ class SettingsDialog(tk.Toplevel):
     """
 
     PAGES = [("ai", "AI 接口"), ("buttons", "主页快捷按钮"),
-             ("intervals", "命令间隔"), ("update", "程序更新")]
+             ("intervals", "命令间隔"), ("ftest", "功能测试"),
+             ("update", "程序更新")]
 
     def __init__(self, master, cfg_path: Path, on_saved=None,
                  app_dir: Path | None = None) -> None:
@@ -4158,6 +4185,7 @@ class SettingsDialog(tk.Toplevel):
         self._saved_cfg = cfg
         self._cmd_intervals = dk.load_cmd_intervals(self.app_dir / "配置" / "命令间隔.json")
         self._cmd_vars: dict[int, tk.StringVar] = {}
+        self._ftest_map = dk.load_ftest_map(self.app_dir / "配置" / "功能测试.json")
         self._page_frames: dict[str, tk.Frame] = {}
         self._nav_btns: dict[str, tk.Button] = {}
         self._cur_page = ""
@@ -4200,6 +4228,7 @@ class SettingsDialog(tk.Toplevel):
         self._build_ai_page()
         self._build_buttons_page()
         self._build_intervals_page()
+        self._build_ftest_page()
         self._build_update_page()
         self.show_page("ai")
 
@@ -4363,7 +4392,83 @@ class SettingsDialog(tk.Toplevel):
         btns.grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
         ttk.Button(btns, text="恢复默认间隔", command=self._reset_intervals).pack(side="left")
 
-    # -------------------------------------------------- 页 4：程序更新
+    # -------------------------------------------------- 页 4：功能测试（v1.37）
+    def _build_ftest_page(self) -> None:
+        p = self._new_page("ftest")
+        tk.Label(p, text="「功能测试…」的检测超时（每条指令等应答的最长时间）与发送间隔"
+                         "（两条指令之间等多久）按板类型分别保存；同类型的板共用一份，"
+                         "在功能测试对话框里改完点「开始测试」也会自动保存。",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8), wraplength=560, justify="left"
+                 ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        tk.Label(p, text="板类型", bg=BG, fg=SUB, font=UI).grid(row=1, column=0, sticky="w", pady=4)
+        self.cb_ftest_type = ttk.Combobox(
+            p, values=ep.sensor_choices(include_auto=False), width=14,
+            state="readonly")
+        self.cb_ftest_type.grid(row=1, column=1, sticky="w", padx=(8, 10))
+        if ep.sensor_choices(include_auto=False):
+            self.cb_ftest_type.set(ep.sensor_choices(include_auto=False)[0])
+        self.cb_ftest_type.bind("<<ComboboxSelected>>", lambda _e: self._ftest_show())
+
+        tk.Label(p, text="检测超时", bg=BG, fg=SUB, font=UI).grid(row=2, column=0, sticky="w", pady=4)
+        self.var_ftest_timeout = tk.StringVar(value="5.0")
+        ttk.Entry(p, textvariable=self.var_ftest_timeout, width=8).grid(
+            row=2, column=1, sticky="w", padx=(8, 6))
+        tk.Label(p, text="秒/步（大于 0）", bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8)).grid(row=2, column=2, sticky="w")
+
+        tk.Label(p, text="发送间隔", bg=BG, fg=SUB, font=UI).grid(row=3, column=0, sticky="w", pady=4)
+        self.var_ftest_interval = tk.StringVar(value="150")
+        ttk.Entry(p, textvariable=self.var_ftest_interval, width=8).grid(
+            row=3, column=1, sticky="w", padx=(8, 6))
+        tk.Label(p, text="ms（0~60000，0=紧接着发）", bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8)).grid(row=3, column=2, sticky="w")
+
+        self.var_ftest_broadcast = tk.BooleanVar(value=False)
+        tk.Checkbutton(p, text="广播模式（发给所有板）", variable=self.var_ftest_broadcast,
+                       bg=BG, activebackground=BG, selectcolor=BG, font=UI
+                       ).grid(row=4, column=0, columnspan=2, sticky="w", pady=4)
+
+        self.var_ftest_hint = tk.StringVar(value="")
+        tk.Label(p, textvariable=self.var_ftest_hint, bg=BG, fg="#166534",
+                 font=("Microsoft YaHei UI", 8), justify="left").grid(
+            row=5, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        for var in (self.var_ftest_timeout, self.var_ftest_interval):
+            var.trace_add("write", lambda *_: self._ftest_apply())
+        self.var_ftest_broadcast.trace_add("write", lambda *_: self._ftest_apply())
+        self._ftest_show()
+
+    def _ftest_cur_key(self) -> str:
+        label = (self.cb_ftest_type.get() or "").strip()
+        code = ep.type_code_of_label(label)
+        return f"{code:02X}" if code is not None else ""
+
+    def _ftest_show(self) -> None:
+        key = self._ftest_cur_key()
+        cfg = self._ftest_map.get(key, dk.DEFAULT_FTEST_CFG)
+        self.var_ftest_timeout.set(str(cfg.get("timeout_s", 5.0)))
+        self.var_ftest_interval.set(str(cfg.get("interval_ms", 150)))
+        self.var_ftest_broadcast.set(bool(cfg.get("broadcast", False)))
+        self.var_ftest_hint.set(f"当前类型 {key or '?'}：编辑后自动暂存，点「保存」写入 "
+                                "配置\\功能测试.json")
+
+    def _ftest_apply(self) -> None:
+        """把编辑框的当前值暂存到对应类型的 map（点保存时落盘）。"""
+        key = self._ftest_cur_key()
+        if not key:
+            return
+        try:
+            timeout_s = max(0.5, float(self.var_ftest_timeout.get()))
+        except ValueError:
+            timeout_s = dk.DEFAULT_FTEST_CFG["timeout_s"]
+        try:
+            interval_ms = max(0, min(60000, int(str(self.var_ftest_interval.get()).strip() or "0")))
+        except ValueError:
+            interval_ms = dk.DEFAULT_FTEST_CFG["interval_ms"]
+        self._ftest_map[key] = {"timeout_s": timeout_s,
+                                "interval_ms": interval_ms,
+                                "broadcast": bool(self.var_ftest_broadcast.get())}
+
+    # -------------------------------------------------- 页 5：程序更新
     def _build_update_page(self) -> None:
         p = self._new_page("update")
         tk.Label(p, text="程序更新只替换程序文件，数据库 / 数据 / 日志 / 输出 / 配置原地保留。",
@@ -4597,11 +4702,13 @@ class SettingsDialog(tk.Toplevel):
             return
         ai_bridge.save_config(self.cfg_path, cfg)
         try:
+            self._ftest_apply()
             dk.save_home_buttons(self.app_dir / "配置" / "主页快捷按钮.json", self._home_btns)
             dk.save_cmd_intervals(self.app_dir / "配置" / "命令间隔.json", intv)
+            dk.save_ftest_map(self.app_dir / "配置" / "功能测试.json", self._ftest_map)
             self._cmd_intervals = intv
         except Exception as exc:                       # noqa: BLE001
-            messagebox.showwarning("保存失败", f"AI 设置已保存，但快捷按钮/命令间隔没存上：{exc}",
+            messagebox.showwarning("保存失败", f"AI 设置已保存，但快捷按钮/命令间隔/功能测试没存上：{exc}",
                                    parent=self)
         if self.on_saved:
             self.on_saved()
