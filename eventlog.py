@@ -290,6 +290,39 @@ class EventLogger:
         return p
 
 
+    # ------------------------------------------------------------ 历史日志（v1.38）
+    def list_log_days(self) -> list[tuple[str, Path]]:
+        """列出日志目录里已有的 events_YYYYMMDD.jsonl，升序返回 [(YYYYMMDD, 路径)]。"""
+        days: list[tuple[str, Path]] = []
+        try:
+            for p in sorted(self.log_dir.glob("events_*.jsonl")):
+                if p.is_file():
+                    days.append((p.stem.split("_", 1)[-1], p))
+        except Exception:                          # noqa: BLE001
+            pass
+        return days
+
+    @staticmethod
+    def load_day_file(path: str | os.PathLike, limit: int = 20000) -> list[dict]:
+        """读历史某天的 events_YYYYMMDD.jsonl，返回记录列表（时间升序，超限取尾部）。"""
+        recs: list[dict] = []
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        recs.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            return []
+        if limit and len(recs) > limit:
+            recs = recs[-limit:]
+        return recs
+
+
 _GLOBAL: EventLogger | None = None
 
 

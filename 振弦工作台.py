@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.37 · 2026-12-18"
+APP_VERSION = "v1.38 · 2026-12-18"
 
 import pandas as pd  # noqa: E402
 
@@ -2560,12 +2560,20 @@ class DatabaseTab(ttk.Frame):
         ttk.Button(bar, text="导出宽表（时间戳为列）", command=self.export_wide).pack(side="left")
         ttk.Button(bar, text="导出长表 CSV", command=self.export_long).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="导出筛选结果…", command=self.export_filtered).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="导出原始报文…", command=self.export_raw).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="高级导出…", command=self.open_adv_export).pack(side="left", padx=(6, 0))
         ttk.Label(bar, textvariable=self.var_stat, style="Sub.TLabel").pack(side="right")
 
         body = ttk.Panedwindow(self, orient="horizontal")
         body.pack(fill="both", expand=True)
 
         left = ttk.Frame(body)
+        tk.Label(left, text="大方向筛选（板类型）").pack(anchor="w", pady=(0, 2))
+        self.var_type = tk.StringVar(value="全部类型")
+        cb_type = ttk.Combobox(left, textvariable=self.var_type, state="readonly", width=16)
+        cb_type.pack(fill="x", pady=(0, 4))
+        cb_type.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
+        self._type_labels: dict[str, int] = {}
         cols = ("board", "type", "n", "first", "last")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", height=14,
                                  selectmode="extended")
@@ -2584,7 +2592,8 @@ class DatabaseTab(ttk.Frame):
         pager.pack(fill="x", pady=(0, 6))
         ttk.Label(pager, text="每页").pack(side="left")
         self.var_size = tk.StringVar(value="100")
-        cb_size = ttk.Combobox(pager, textvariable=self.var_size, values=("100", "200"),
+        cb_size = ttk.Combobox(pager, textvariable=self.var_size,
+                               values=("100", "200", "500", "1000"),
                                width=5, state="readonly")
         cb_size.pack(side="left", padx=(4, 2))
         cb_size.bind("<<ComboboxSelected>>", lambda _e: self.first_page())
@@ -2749,15 +2758,26 @@ class DatabaseTab(ttk.Frame):
         if self.conn is None:
             return
         keep = self._selected()
+        try:
+            self._type_labels = {"全部类型": 0}
+            for code in db.type_list(self.conn):
+                self._type_labels[self._type_label(code)] = code
+            cur_t = self.var_type.get()
+            self.cb_type.configure(values=list(self._type_labels))
+            if cur_t not in self._type_labels:
+                self.var_type.set("全部类型")
+        except Exception:
+            pass
+        tcode = self._type_code()
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         try:
-            df = db.boards(self.conn)
+            df = db.boards(self.conn, type_code=tcode or None)
         except Exception as exc:
             self.var_stat.set(f"读库失败：{exc}")
             return
-        st = db.stats(self.conn)
-        # 「（全部）」这一行用来翻看整个库，不分板
+        st = db.stats(self.conn, type_code=tcode or None)
+        # 「（全部）」这一行用来翻看整个库（或当前类型筛选下的全部），不分板
         all_item = self.tree.insert("", "end", values=(
             "（全部）", "—", f"{st['rows']:,}",
             str(st['first'])[:19], str(st['last'])[:19]))
@@ -2774,9 +2794,10 @@ class DatabaseTab(ttk.Frame):
                                                       str(r.首条)[:19], str(r.末条)[:19]))
             if keep == r.主板号:
                 sel_iid = iid
+        scope = "" if not tcode else f"（{self.var_type.get()}）"
         self.var_stat.set(
             f"{st['boards']} 块板 / {st['rows']:,} 条　"
-            f"{str(st['first'])[:19]} → {str(st['last'])[:19]}")
+            f"{str(st['first'])[:19]} → {str(st['last'])[:19]}{scope}")
         self.tree.selection_set(sel_iid)
         self.tree.focus(sel_iid)
         self.page = 1
@@ -2852,10 +2873,17 @@ class DatabaseTab(ttk.Frame):
     # ---------------------------------------------------------------- 分页
     def _size(self) -> int:
         try:
-            return max(10, int(self.var_size.get()))
+            return max(10, min(1000, int(self.var_size.get())))
         except Exception:
             self.var_size.set("100")
             return 100
+
+    def _type_code(self) -> int | None:
+        return self._type_labels.get(self.var_type.get())
+
+    def _type_label(self, code: int) -> str:
+        name = ep.TYPE_NAMES.get(code, f"0x{code:02X}")
+        return f"{code:02X} {name}"
 
     def load_page(self) -> None:
         if self.conn is None:
@@ -2863,9 +2891,10 @@ class DatabaseTab(ttk.Frame):
         board = self._selected()
         size = self._size()
         f = getattr(self, "filt", {}) or {}
+        tcode = self._type_code() or None
         try:
             total = db.count_samples(self.conn, board, f.get("t0"), f.get("t1"),
-                                     conds=f.get("conds") or [])
+                                     conds=f.get("conds") or [], type_code=tcode)
         except Exception as exc:
             self.var_tip.set(f"读库失败：{exc}")
             return
@@ -2874,7 +2903,7 @@ class DatabaseTab(ttk.Frame):
         self.total = total
         df = db.query(self.conn, board, f.get("t0"), f.get("t1"),
                       limit=size, offset=(self.page - 1) * size,
-                      conds=f.get("conds") or [])
+                      conds=f.get("conds") or [], type_code=tcode)
 
         for iid in self.pv.get_children():
             self.pv.delete(iid)
@@ -2998,7 +3027,7 @@ class DatabaseTab(ttk.Frame):
         if self.conn is None:
             return
         try:
-            first, last = db.span(self.conn, self._selected())
+            first, last = db.span(self.conn, self._selected(), self._type_code() or None)
         except Exception:
             return
         self.var_t0.set(first[:19])
@@ -3071,6 +3100,57 @@ class DatabaseTab(ttk.Frame):
         self.page = 1
         self.sync_range()
         self.load_page()
+
+    # ---------------------------------------------------------------- 原始报文 / 高级导出（v1.38）
+    def export_raw(self) -> None:
+        """把库里的原始报文反导出成 .txt（回复帧 + 按读数重编码的 0x36 存储帧）。"""
+        if self.conn is None:
+            return
+        try:
+            f = self._current_filter()
+        except ValueError as exc:
+            messagebox.showwarning("筛选条件有误", str(exc))
+            return
+        board = self._selected()
+        out = filedialog.asksaveasfilename(
+            title="导出原始报文（反导出）", defaultextension=".txt",
+            initialdir=str(APP_DIR / "输出"),
+            initialfile=f"原始报文_{board or '全部'}_{dt.datetime.now():%Y%m%d_%H%M%S}.txt",
+            filetypes=[("文本（十六进制帧）", "*.txt")])
+        if not out:
+            return
+        tcode = self._type_code() or None
+        self.var_tip.set("正在反导出原始报文…")
+
+        def work():
+            conn = db.connect(self.db_path)
+            try:
+                r = db.export_raw_frames(conn, out, board, f["t0"], f["t1"],
+                                         conds=f["conds"], type_code=tcode)
+            finally:
+                conn.close()
+            self.after(0, lambda: self.var_tip.set(
+                f"原始报文已导出：{r['out']}\n回复帧 {r['reply_frames']:,} 条 + "
+                f"重编码存储帧 {r['sample_frames']:,} 条，共 {r['total']:,} 行"))
+            self.after(0, lambda: self.app.say(
+                f"已反导出原始报文 {r['total']:,} 帧"))
+            self.after(0, lambda: self.app.log_event(
+                "INFO", "db", "db.export_raw", "反导出原始报文",
+                {"out": r["out"], "reply_frames": r["reply_frames"],
+                 "sample_frames": r["sample_frames"], "total": r["total"],
+                 "board": board, "type_code": tcode}))
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_adv_export(self) -> None:
+        """高级导出：高自由度定义导出的数据类型、范围、通道、格式。"""
+        if self.conn is None:
+            return
+        try:
+            f = self._current_filter()
+        except ValueError as exc:
+            messagebox.showwarning("筛选条件有误", str(exc))
+            return
+        ExportDialog(self, self, f)
 
     def export_filtered(self) -> None:
         if self.conn is None:
@@ -3356,6 +3436,339 @@ def _uninstall() -> int:
         encoding="gbk")
     subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000)
     return 0
+
+
+class ExportDialog(tk.Toplevel):
+    """高级导出（v1.38）：高自由度定义导出的数据类型、范围、通道与格式。"""
+
+    def __init__(self, master: tk.Misc, tab: "DatabaseTab", f: dict) -> None:
+        super().__init__(master)
+        self.title("高级导出")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+        self.tab = tab
+        self.f = f or {"t0": None, "t1": None, "conds": []}
+        try:
+            self.conn = db.connect(tab.db_path)
+        except Exception as exc:
+            messagebox.showerror("数据库", f"打不开数据库：{exc}", parent=self)
+            self.destroy()
+            raise
+
+        wrap = tk.Frame(self, bg=BG, padx=18, pady=14)
+        wrap.pack(fill="both", expand=True)
+        lab = lambda t: tk.Label(wrap, text=t, bg=BG, fg=INK, font=("Microsoft YaHei UI", 9, "bold"))
+        sub = lambda t: tk.Label(wrap, text=t, bg=BG, fg=SUB, font=("Microsoft YaHei UI", 9))
+
+        # ---------- 范围
+        lab("范围").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        tk.Label(wrap, text="主板号（留空=全部）", bg=BG, fg=SUB).grid(row=1, column=0, sticky="w", padx=(14, 0))
+        self.var_board = tk.StringVar(value=tab._selected() or "")
+        tk.Entry(wrap, textvariable=self.var_board, width=20).grid(row=1, column=1, sticky="w", padx=(8, 0))
+        tk.Label(wrap, text="板类型（大方向筛选）", bg=BG, fg=SUB).grid(row=2, column=0, sticky="w", padx=(14, 0))
+        self.var_type = tk.StringVar(value=tab.var_type.get())
+        self.cb_type = ttk.Combobox(wrap, textvariable=self.var_type, width=18, state="readonly",
+                                    values=list(tab._type_labels))
+        self.cb_type.grid(row=2, column=1, sticky="w", padx=(8, 0))
+        tk.Label(wrap, text="开始时间", bg=BG, fg=SUB).grid(row=3, column=0, sticky="w", padx=(14, 0))
+        self.var_t0 = tk.StringVar(value=self.f.get("t0") or "")
+        tk.Entry(wrap, textvariable=self.var_t0, width=20).grid(row=3, column=1, sticky="w", padx=(8, 0))
+        tk.Label(wrap, text="结束时间", bg=BG, fg=SUB).grid(row=4, column=0, sticky="w", padx=(14, 0))
+        self.var_t1 = tk.StringVar(value=self.f.get("t1_show") or self.f.get("t1") or "")
+        tk.Entry(wrap, textvariable=self.var_t1, width=20).grid(row=4, column=1, sticky="w", padx=(8, 0))
+        self.var_cond = tk.StringVar(value=tab._filter_text(self.f) or "（无）")
+        tk.Label(wrap, text="数值条件", bg=BG, fg=SUB).grid(row=5, column=0, sticky="w", padx=(14, 0))
+        tk.Label(wrap, textvariable=self.var_cond, bg=BG, fg=INK, anchor="w", justify="left",
+                 wraplength=420).grid(row=5, column=1, sticky="w", padx=(8, 0))
+        ttk.Button(wrap, text="同步数据库页筛选", command=self._sync_filter).grid(row=6, column=1, sticky="w", padx=(8, 0))
+
+        # ---------- 通道
+        lab("通道（长表按通道分文件；宽表/图表固定 8 通道）").grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 6))
+        chrow = tk.Frame(wrap, bg=BG)
+        chrow.grid(row=8, column=0, columnspan=2, sticky="w", padx=(14, 0))
+        self.ch_vars: dict[str, tk.BooleanVar] = {}
+        for i, ch in enumerate(db.VALUE_COLS):
+            v = tk.BooleanVar(value=True)
+            self.ch_vars[ch] = v
+            tk.Checkbutton(chrow, text=ch, variable=v, bg=BG, fg=INK, activebackground=BG,
+                           selectcolor="white").pack(side="left", padx=(0, 8))
+
+        # ---------- 内容
+        lab("内容").grid(row=9, column=0, columnspan=2, sticky="w", pady=(12, 6))
+        crow = tk.Frame(wrap, bg=BG)
+        crow.grid(row=10, column=0, columnspan=2, sticky="w", padx=(14, 0))
+        self.c_raw, self.c_wide, self.c_stat, self.c_frame, self.c_chart = \
+            tk.BooleanVar(value=True), tk.BooleanVar(value=True), tk.BooleanVar(value=True), \
+            tk.BooleanVar(value=True), tk.BooleanVar(value=False)
+        tk.Checkbutton(crow, text="原始数据（长表）", variable=self.c_raw, bg=BG, fg=INK,
+                       activebackground=BG, selectcolor="white").pack(side="left")
+        tk.Checkbutton(crow, text="处理数据（宽表）", variable=self.c_wide, bg=BG, fg=INK,
+                       activebackground=BG, selectcolor="white").pack(side="left", padx=(10, 0))
+        tk.Checkbutton(crow, text="统计摘要", variable=self.c_stat, bg=BG, fg=INK,
+                       activebackground=BG, selectcolor="white").pack(side="left", padx=(10, 0))
+        tk.Checkbutton(crow, text="原始报文（反导出）", variable=self.c_frame, bg=BG, fg=INK,
+                       activebackground=BG, selectcolor="white").pack(side="left", padx=(10, 0))
+        tk.Checkbutton(crow, text="交互图表（HTML）", variable=self.c_chart, bg=BG, fg=INK,
+                       activebackground=BG, selectcolor="white").pack(side="left", padx=(10, 0))
+        self.var_replies = tk.BooleanVar(value=True)
+        tk.Checkbutton(crow, text="原始报文含回复帧", variable=self.var_replies, bg=BG, fg=SUB,
+                       activebackground=BG, selectcolor="white").pack(side="left", padx=(16, 0))
+        # 长表格式
+        frow = tk.Frame(wrap, bg=BG)
+        frow.grid(row=11, column=0, columnspan=2, sticky="w", padx=(14, 0), pady=(6, 0))
+        tk.Label(frow, text="长表格式：", bg=BG, fg=SUB).pack(side="left")
+        self.var_fmt = tk.StringVar(value="xlsx")
+        for text in ("xlsx", "csv"):
+            tk.Radiobutton(frow, text=text, value=text, variable=self.var_fmt, bg=BG, fg=INK,
+                           activebackground=BG, selectcolor="white").pack(side="left", padx=(0, 8))
+        self.var_split = tk.BooleanVar(value=False)
+        tk.Checkbutton(frow, text="按板类型分目录归档", variable=self.var_split, bg=BG, fg=SUB,
+                       activebackground=BG, selectcolor="white").pack(side="left", padx=(16, 0))
+
+        # ---------- 输出目录
+        lab("输出目录").grid(row=12, column=0, columnspan=2, sticky="w", pady=(12, 6))
+        orow = tk.Frame(wrap, bg=BG)
+        orow.grid(row=13, column=0, columnspan=2, sticky="ew", padx=(14, 0))
+        self.var_out = tk.StringVar(
+            value=str(APP_DIR / "输出" / f"导出_{dt.datetime.now():%Y%m%d_%H%M%S}"))
+        tk.Entry(orow, textvariable=self.var_out, width=56).pack(side="left")
+        ttk.Button(orow, text="浏览…", command=self._browse).pack(side="left", padx=(8, 0))
+
+        btns = tk.Frame(wrap, bg=BG)
+        btns.grid(row=14, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        self.var_status = tk.StringVar(value="")
+        tk.Label(wrap, textvariable=self.var_status, bg=BG, fg="#0B5FA5",
+                 font=("Microsoft YaHei UI", 8), anchor="w", justify="left").grid(
+            row=15, column=0, columnspan=2, sticky="w", padx=(14, 0))
+        ttk.Button(btns, text="开始导出", command=self.start).pack(side="left")
+        ttk.Button(btns, text="取消", command=self.destroy).pack(side="left", padx=(10, 0))
+
+        self.update_idletasks()
+        x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
+        y = master.winfo_rooty() + 60
+        self.geometry(f"+{x}+{y}")
+
+    # ------------------------------------------------------------- 交互
+    def _sync_filter(self) -> None:
+        try:
+            self.f = self.tab._current_filter()
+        except ValueError as exc:
+            messagebox.showwarning("筛选条件有误", str(exc), parent=self)
+            return
+        self.var_t0.set(self.f.get("t0") or "")
+        self.var_t1.set(self.f.get("t1_show") or self.f.get("t1") or "")
+        self.var_cond.set(self.tab._filter_text(self.f) or "（无）")
+
+    def _browse(self) -> None:
+        d = filedialog.askdirectory(initialdir=str(APP_DIR / "输出"), title="选择导出目录")
+        if d:
+            self.var_out.set(d)
+
+    def _channels(self) -> list[str]:
+        return [ch for ch, v in self.ch_vars.items() if v.get()]
+
+    def _cond_ok(self) -> dict | None:
+        """校验时间/条件 → (t0, t1, conds)；出错弹窗返回 None。"""
+        t0 = self.var_t0.get().strip() or None
+        t1 = self.var_t1.get().strip() or None
+        for label, text in (("开始时间", t0), ("结束时间", t1)):
+            if text:
+                try:
+                    dt.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    try:
+                        dt.datetime.strptime(text, "%Y-%m-%d %H:%M")
+                    except ValueError:
+                        messagebox.showwarning("时间有误", f"{label}「{text}」格式不对，要 YYYY-MM-DD HH:MM:SS", parent=self)
+                        return None
+        if t1:
+            if len(t1) == 16:
+                t1 = t1 + ":59.999"
+            elif len(t1) == 19:
+                t1 = t1 + ".999"
+        return t0, t1, self.f.get("conds") or []
+
+    def start(self) -> None:
+        if getattr(self, "_busy", False):
+            return
+        self._busy = True
+        got = self._cond_ok()
+        if got is None:
+            self._busy = False
+            return
+        t0, t1, conds = got
+        board = self.var_board.get().strip() or None
+        type_label = self.var_type.get()
+        tcode = self.tab._type_labels.get(type_label)
+        channels = self._channels()
+        if not (self.c_raw.get() or self.c_wide.get() or self.c_stat.get()
+                or self.c_frame.get() or self.c_chart.get()):
+            self._busy = False
+            messagebox.showwarning("内容", "至少勾选一种导出内容。", parent=self)
+            return
+        if self.c_wide.get() and not channels:
+            self._busy = False
+            messagebox.showwarning("通道", "宽表导出至少要选一个通道。", parent=self)
+            return
+        out_root = Path(self.var_out.get().strip())
+        self.var_status.set("正在导出…")
+        self.start_btn = None
+        meta = {"board": board, "type": tcode, "t0": t0, "t1": t1, "out": str(out_root),
+                "split": self.var_split.get(),
+                "content": [k for k, v in
+                            (("raw", self.c_raw.get()), ("wide", self.c_wide.get()),
+                             ("stat", self.c_stat.get()), ("frame", self.c_frame.get()),
+                             ("chart", self.c_chart.get())) if v]}
+        threading.Thread(
+            target=self._work,
+            args=(out_root, board, tcode, t0, t1, conds, channels, meta),
+            daemon=True).start()
+
+    # ------------------------------------------------------------- 导出执行（工作线程）
+    def _scope_boards(self, conn, board: str | None, tcode: int | None) -> list[str]:
+        if board:
+            return [board]
+        df = db.boards(conn, type_code=tcode)
+        if df.empty:
+            return []
+        return df["主板号"].astype(str).tolist()
+
+    def _board_type(self, conn, board: str) -> int:
+        try:
+            row = conn.execute(
+                "SELECT board_type FROM board WHERE board_no=?", (board,)).fetchone()
+            return int(row[0]) if row and row[0] else 0
+        except Exception:
+            return 0
+
+    def _dir_for(self, out_root: Path, conn, board: str, split: bool) -> Path:
+        if not split:
+            return out_root
+        code = self._board_type(conn, board)
+        name = ep.TYPE_NAMES.get(code, f"0x{code:02X}")
+        d = out_root / f"{code:02X}_{name}"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _work(self, out_root, board, tcode, t0, t1, conds, channels, meta) -> None:
+        conn = db.connect(self.tab.db_path)
+        made: list[str] = []
+        err: str | None = None
+        try:
+            out_root.mkdir(parents=True, exist_ok=True)
+            boards = self._scope_boards(conn, board, tcode)
+            if not boards:
+                err = "这个范围里没有主板号数据。"
+                return
+            for b in boards:
+                d = self._dir_for(out_root, conn, b, self.var_split.get())
+                d.mkdir(parents=True, exist_ok=True)
+                # 原始数据（长表）
+                if self.c_raw.get():
+                    for ch in (channels or [None]):
+                        name = f"原始数据_{b}" + (f"_{ch}" if ch else "")
+                        if self.var_fmt.get() == "csv":
+                            p = d / f"{name}.csv"
+                            db.export_long_csv(conn, p, b, t0, t1, ch=ch, conds=conds)
+                        else:
+                            p = d / f"{name}.xlsx"
+                            db.export_rows_workbook(conn, p, b, t0, t1, ch=ch,
+                                                    conds=conds)
+                        made.append(str(p))
+                # 处理数据（宽表，每通道一本）
+                if self.c_wide.get():
+                    for ch in channels:
+                        p = d / f"处理数据_宽表_{b}_{ch}.xlsx"
+                        db.export_matrix_workbook(conn, p, only=[b], t0=t0, t1=t1,
+                                                  ch=ch, conds=conds)
+                        made.append(str(p))
+                # 统计摘要
+                if self.c_stat.get():
+                    p = d / f"统计摘要_{b}.xlsx"
+                    self._export_stat(conn, p, [b], t0, t1, conds)
+                    made.append(str(p))
+                # 原始报文（反导出）
+                if self.c_frame.get():
+                    p = d / f"原始报文_{b}.txt"
+                    r = db.export_raw_frames(conn, p, b, t0, t1, conds=conds,
+                                             include_replies=self.var_replies.get(),
+                                             include_samples=True)
+                    made.append(f"{p}（回复 {r['reply_frames']:,} + 存储帧 {r['sample_frames']:,}）")
+                # 交互图表：反导出样本帧 → 复用 生成交互图表.build
+                if self.c_chart.get():
+                    import 生成交互图表 as htmlgen
+                    tmp = d / f"_tmp_{b}.txt"
+                    db.export_raw_frames(conn, tmp, b, t0, t1, conds=conds,
+                                         include_replies=False, include_samples=True)
+                    p = d / f"交互图表_{b}.html"
+                    try:
+                        htmlgen.build(tmp, p)
+                        made.append(str(p))
+                    except Exception as exc:
+                        made.append(f"（图表失败 {b}：{exc}）")
+                    finally:
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+        finally:
+            conn.close()
+        self.after(0, lambda: self._done(made, err, meta))
+
+    def _export_stat(self, conn, out: Path, boards: list[str], t0, t1, conds) -> None:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "统计摘要"
+        head_font = Font(name=vz.FONT_CN, size=9, bold=True, color="FFFFFF")
+        head_fill = PatternFill("solid", fgColor="1F4E78")
+        body_font = Font(name=vz.FONT_CN, size=9)
+        thin = Side(style="thin", color="D9D9D9")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        headers = ["主板号", "记录数", "首条", "末条"]
+        for c, h in enumerate(headers, start=1):
+            cell = ws.cell(row=1, column=c, value=h)
+            cell.font, cell.fill, cell.border = head_font, head_fill, border
+            cell.alignment = Alignment(horizontal="center")
+        r = 1
+        for b in boards:
+            n = db.count_samples(conn, b, t0, t1, conds=conds)
+            first, last = ("—", "—")
+            try:
+                first, last = db.span(conn, b)
+            except Exception:
+                pass
+            r += 1
+            for c, v in enumerate([b, n, str(first)[:19], str(last)[:19]], start=1):
+                cell = ws.cell(row=r, column=c, value=v)
+                cell.font = body_font
+                cell.border = border
+        for c, w in enumerate([14, 12, 24, 24], start=1):
+            ws.column_dimensions[get_column_letter(c)].width = w
+        wb.save(out)
+
+    def _done(self, made: list[str], err: str | None, meta: dict) -> None:
+        self._busy = False
+        if err:
+            self.var_status.set(f"导出失败：{err}")
+            messagebox.showerror("高级导出", f"导出失败：{err}", parent=self)
+            return
+        text = f"完成：导出 {len(made)} 个文件到 {meta['out']}"
+        self.var_status.set(text)
+        try:
+            self.tab.app.say(f"高级导出完成：{len(made)} 个文件")
+            self.tab.app.log_event("INFO", "db", "db.export_adv", "高级导出完成",
+                                   {"n": len(made), **meta})
+        except Exception:
+            pass
+        messagebox.showinfo("高级导出", f"{text}\n\n" + "\n".join(made[:12])
+                            + ("\n…" if len(made) > 12 else ""), parent=self)
 
 
 class TimerDialog(tk.Toplevel):
@@ -5890,6 +6303,13 @@ class LogTab(ttk.Frame):
 
         top = tk.Frame(self, bg=CARD)
         top.pack(fill="x", padx=10, pady=(10, 6))
+        tk.Label(top, text="日期", bg=CARD, fg=SUB, font=UI).pack(side="left")
+        self.var_day = tk.StringVar(value="今天（实时）")
+        self.cb_day = ttk.Combobox(top, textvariable=self.var_day, state="readonly", width=26)
+        self.cb_day.pack(side="left", padx=(4, 10))
+        self.cb_day.bind("<<ComboboxSelected>>", lambda _e: self._on_day_changed())
+        self._day_path = None
+        self._refresh_days()
         tk.Label(top, text="级别", bg=CARD, fg=SUB, font=UI).pack(side="left")
         self.var_level = tk.StringVar(value="全部 (DEBUG+)")
         cb = ttk.Combobox(top, textvariable=self.var_level, state="readonly", width=14,
@@ -5954,7 +6374,7 @@ class LogTab(ttk.Frame):
         bottom = tk.Frame(self, bg=CARD)
         bottom.pack(fill="x", padx=10, pady=(0, 8))
         ttk.Button(bottom, text="复制选中记录", command=self.copy_selected).pack(side="left")
-        tk.Label(bottom, text="日志按天写入 事件日志\\events_YYYYMMDD.jsonl；"
+        tk.Label(bottom, text="日志按天写入 事件日志\\events_YYYYMMDD.jsonl，右上角「日期」可回看以往任何一天的日志；"
                               "「导出事件包」含事件 + 现场状态 + 最近收发原始日志，可直接发给 AI 排查。",
                  bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=10)
 
@@ -5978,7 +6398,7 @@ class LogTab(ttk.Frame):
                 got += 1
         except queue.Empty:
             pass
-        if got:
+        if got and self._day_path is None:
             self._dirty = True
         if self._dirty and self.winfo_ismapped():
             self.refresh()
@@ -5992,6 +6412,43 @@ class LogTab(ttk.Frame):
                 pass
         self._reload_job = self.after(350, self.refresh)
 
+    # ---------------------------------------------------------------- 历史日期（v1.38）
+    def _refresh_days(self) -> None:
+        days = EVENT_LOG.list_log_days()
+        labels = ["今天（实时）"]
+        for day, _p in days:
+            labels.append(f"{day[:4]}-{day[4:6]}-{day[6:8]}（events_{day}.jsonl）")
+        cur = self.var_day.get()
+        self.cb_day.configure(values=labels)
+        if cur not in labels:
+            self.var_day.set("今天（实时）")
+            self._day_path = None
+
+    def _on_day_changed(self) -> None:
+        label = self.var_day.get()
+        self._day_path = None
+        if label != "今天（实时）":
+            for day, p in EVENT_LOG.list_log_days():
+                if f"（events_{day}.jsonl）" in label:
+                    self._day_path = p
+                    break
+        self.refresh()
+
+    def _source_events(self) -> list[dict]:
+        if self._day_path is None:
+            return EVENT_LOG.snapshot()
+        return EVENT_LOG.load_day_file(self._day_path)
+
+    def _filter_source(self) -> list[dict]:
+        events = EVENT_LOG.filter_events(
+            self._source_events(), min_level=self._min_level(),
+            category=self._cat(), search=self.var_search.get().strip())
+        return events[-1500:] if len(events) > 1500 else events
+
+    def _cat(self) -> str:
+        cat = self.var_cat.get()
+        return "" if cat == "全部" else cat
+
     # ---------------------------------------------------------------- 查询/刷新
     def _min_level(self) -> str:
         label = self.var_level.get()
@@ -6004,13 +6461,11 @@ class LogTab(ttk.Frame):
         self._reload_job = None
         self._dirty = False
         min_level = self._min_level()
-        cat = self.var_cat.get()
-        cat = "" if cat == "全部" else cat
         search = self.var_search.get().strip()
-        self._all_events = EVENT_LOG.snapshot()
-        events = EVENT_LOG.recent(limit=1500, min_level=min_level,
-                                  category=cat, search=search)
-        sig = f"{len(self._all_events)}|{min_level}|{cat}|{search}"
+        self._refresh_days()
+        self._all_events = self._source_events()
+        events = self._filter_source()
+        sig = f"{len(self._all_events)}|{min_level}|{self._cat()}|{search}|{self.var_day.get()}"
         self._last_sig = sig
         self.tree.delete(*self.tree.get_children())
         self._records = {}
@@ -6028,10 +6483,13 @@ class LogTab(ttk.Frame):
         if events:
             self.tree.see(str(events[-1].get("seq", "")))
         err = EVENT_LOG.write_error
-        self.var_stat.set(
-            f"显示 {len(events)} / 内存缓存 {len(self._all_events)} 条事件"
-            + (f"　⚠ {err}" if err else "")
-            + "（按级别/类别/关键词筛选，选一行看完整详情）")
+        if self._day_path is None:
+            src_txt = f"显示 {len(events)} / 内存缓存 {len(self._all_events)} 条事件"
+        else:
+            day = self.var_day.get().split("（")[0]
+            src_txt = f"{day} · 显示 {len(events)} / 当日文件共 {len(self._all_events)} 条事件"
+        self.var_stat.set(src_txt + (f"　⚠ {err}" if err else "")
+                          + "（按级别/类别/关键词筛选，选一行看完整详情）")
         if not events:
             self._set_detail("当前筛选条件下没有事件。\n"
                              "可以放宽级别（如「全部 (DEBUG+)」）或清空关键词后再看。")
@@ -6056,11 +6514,7 @@ class LogTab(ttk.Frame):
         self.detail.configure(state="disabled")
 
     def _filtered(self) -> list[dict]:
-        min_level = self._min_level()
-        cat = self.var_cat.get()
-        cat = "" if cat == "全部" else cat
-        return EVENT_LOG.recent(limit=1500, min_level=min_level,
-                                category=cat, search=self.var_search.get().strip())
+        return self._filter_source()
 
     # ---------------------------------------------------------------- 复制/导出
     def copy_filtered(self) -> None:

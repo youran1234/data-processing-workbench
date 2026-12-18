@@ -5,6 +5,11 @@ import pathlib
 import sys
 import tempfile
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import debug_kit as dk
 

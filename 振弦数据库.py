@@ -390,13 +390,26 @@ def _num(v):
 
 
 # ------------------------------------------------------------------ 查询
-def boards(conn: sqlite3.Connection) -> pd.DataFrame:
+def boards(conn: sqlite3.Connection, type_code: int | None = None) -> pd.DataFrame:
     q = """SELECT board_no AS 主板号, board_type AS 类型, module AS 通讯模块,
                   COALESCE(board_full, '') AS 完整板号,
                   n_rows AS 记录数, first_ts AS 首条, last_ts AS 末条,
                   updated_at AS 更新时间
-           FROM board ORDER BY board_no"""
-    return pd.read_sql_query(q, conn)
+           FROM board"""
+    args: list = []
+    if type_code is not None:
+        q += " WHERE board_type = ?"
+        args.append(int(type_code))
+    q += " ORDER BY board_no"
+    return pd.read_sql_query(q, conn, params=args)
+
+
+def type_list(conn: sqlite3.Connection) -> list[int]:
+    """库里出现过的采集板类型（大方向），升序。"""
+    rows = conn.execute(
+        "SELECT DISTINCT board_type FROM board "
+        "WHERE board_type IS NOT NULL AND board_type != 0 ORDER BY board_type").fetchall()
+    return [int(r["board_type"]) for r in rows]
 
 
 def board_full_id(conn: sqlite3.Connection, board_no: str) -> str:
@@ -420,17 +433,22 @@ VALUE_COLS = {
 def _where(board: str | None, t0: str | None, t1: str | None,
            ch: str | None = None, vmin: float | None = None,
            vmax: float | None = None,
-           conds: list[dict] | None = None) -> tuple[str, list]:
+           conds: list[dict] | None = None,
+           type_code: int | None = None) -> tuple[str, list]:
     """拼 WHERE 片段：板 + 时间段 + 若干条数值条件（条件之间是 AND）。
 
     conds 里每一项形如 {"ch": "频率CH1", "vmin": 1000, "vmax": 2000}，
     通道为 None/未知则跳过；只给下限=≥，只给上限=≤，都给=区间。
     为兼容旧调用，ch/vmin/vmax 仍可单独传一条。
+    type_code：采集板类型（大方向）筛选，None 表示不筛。
     """
     sql, args = "", []
     if board:
         sql += " AND b.board_no = ?"
         args.append(board)
+    if type_code is not None:
+        sql += " AND b.board_type = ?"
+        args.append(int(type_code))
     if t0:
         sql += " AND s.ts >= ?"
         args.append(t0)
@@ -446,6 +464,10 @@ def _where(board: str | None, t0: str | None, t1: str | None,
         if not col:
             continue
         lo, hi = it.get("vmin"), it.get("vmax")
+        if lo is None and hi is None:
+            # 只选通道没给范围 = 只要这条通道有读数（v1.38 高级导出用）
+            sql += f" AND {col} IS NOT NULL"
+            continue
         if lo is not None:
             sql += f" AND {col} >= ?"
             args.append(float(lo))
@@ -466,8 +488,9 @@ def query(conn: sqlite3.Connection, board: str | None = None,
           t0: str | None = None, t1: str | None = None, limit: int | None = None,
           offset: int = 0, ch: str | None = None,
           vmin: float | None = None, vmax: float | None = None,
-          conds: list[dict] | None = None) -> pd.DataFrame:
-    where, args = _where(board, t0, t1, ch, vmin, vmax, conds)
+          conds: list[dict] | None = None,
+          type_code: int | None = None) -> pd.DataFrame:
+    where, args = _where(board, t0, t1, ch, vmin, vmax, conds, type_code)
     sql = SELECT_COLS + where
     # 按时间升序排（分页浏览时"全部"也是时间顺序）；同一时刻再按板号
     sql += " ORDER BY s.ts, b.board_no"
@@ -484,9 +507,10 @@ def count_samples(conn: sqlite3.Connection, board: str | None = None,
                   t0: str | None = None, t1: str | None = None,
                   ch: str | None = None, vmin: float | None = None,
                   vmax: float | None = None,
-                  conds: list[dict] | None = None) -> int:
+                  conds: list[dict] | None = None,
+                  type_code: int | None = None) -> int:
     """按同样的筛选条件统计条数，用于分页的总页数。"""
-    where, args = _where(board, t0, t1, ch, vmin, vmax, conds)
+    where, args = _where(board, t0, t1, ch, vmin, vmax, conds, type_code)
     sql = "SELECT COUNT(*) FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1" + where
     return int(conn.execute(sql, args).fetchone()[0])
 
@@ -503,9 +527,10 @@ def query_page(conn: sqlite3.Connection, board: str | None, page: int, size: int
                  ch=ch, vmin=vmin, vmax=vmax, conds=conds), total
 
 
-def span(conn: sqlite3.Connection, board: str | None = None) -> tuple[str, str]:
-    """某块板（或全部）的时间范围，用来预填筛选框。"""
-    where, args = _where(board, None, None)
+def span(conn: sqlite3.Connection, board: str | None = None,
+         type_code: int | None = None) -> tuple[str, str]:
+    """某块板（或全部/某类型）的时间范围，用来预填筛选框。"""
+    where, args = _where(board, None, None, type_code=type_code)
     sql = "SELECT MIN(s.ts), MAX(s.ts) FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1" + where
     row = conn.execute(sql, args).fetchone()
     return (row[0] or "", row[1] or "")
@@ -532,10 +557,20 @@ def _short(ts: str) -> str:
     return ts[:19] if len(ts) >= 19 else ts
 
 
-def stats(conn: sqlite3.Connection) -> dict:
-    n_board = conn.execute("SELECT COUNT(*) FROM board").fetchone()[0]
-    n_row = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
-    span = conn.execute("SELECT MIN(ts), MAX(ts) FROM sample").fetchone()
+def stats(conn: sqlite3.Connection, type_code: int | None = None) -> dict:
+    if type_code is None:
+        n_board = conn.execute("SELECT COUNT(*) FROM board").fetchone()[0]
+        n_row = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+        span = conn.execute("SELECT MIN(ts), MAX(ts) FROM sample").fetchone()
+    else:
+        n_board = conn.execute("SELECT COUNT(*) FROM board WHERE board_type = ?",
+                               (int(type_code),)).fetchone()[0]
+        n_row = conn.execute(
+            "SELECT COUNT(*) FROM sample s JOIN board b ON b.id = s.board_id "
+            "WHERE b.board_type = ?", (int(type_code),)).fetchone()[0]
+        span = conn.execute(
+            "SELECT MIN(s.ts), MAX(s.ts) FROM sample s JOIN board b ON b.id = s.board_id "
+            "WHERE b.board_type = ?", (int(type_code),)).fetchone()
     return {"boards": n_board, "rows": n_row, "first": span[0], "last": span[1]}
 
 
@@ -835,3 +870,191 @@ def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = 
     new = after - before
     return {"boards": len(id_map), "src_rows": int(src_rows), "new": new,
             "dup": max(0, int(src_rows) - new), "total": after}
+
+
+# ------------------------------------------------------------------ 反导出原始报文（v1.38）
+_RAW_TAIL = bytes.fromhex("00 0B 00 00 03")
+_REC_FREQ_MARKER = bytes.fromhex("6A 30 31 0A 01 02")
+_REC_TEMP_MARKER = bytes.fromhex("6A 30 31 0A 01 01")
+
+
+def _bcd(v: int) -> int:
+    """0~99 → BCD 字节；越界回 0xFF（无效）。"""
+    if 0 <= v <= 99:
+        return ((v // 10) << 4) | (v % 10)
+    return 0xFF
+
+
+def _ts_bcd8(ts: str) -> bytes:
+    """'YYYY-MM-DD HH:MM:SS[.mmm]' → 8 字节 BCD（10ms,S,M,H,W,D,MON,Y）。"""
+    t = dt.datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
+    ms = 0
+    if len(ts) > 20 and ts[19] == ".":
+        try:
+            ms = int(ts[20:23].ljust(3, "0")[:3])
+        except ValueError:
+            ms = 0
+    return bytes([_bcd(ms // 10), _bcd(t.second), _bcd(t.minute), _bcd(t.hour),
+                  _bcd(t.weekday() + 1), _bcd(t.day), _bcd(t.month),
+                  _bcd(t.year - 2000)])
+
+
+def _i16(v) -> bytes:
+    """数值 → 大端 int16；缺测/非数回 0xFFFF。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return b"\xff\xff"
+    if f != f or f in (float("inf"), float("-inf")):
+        return b"\xff\xff"
+    i = int(round(f))
+    if i < -32768:
+        i = -32768
+    if i > 32767:
+        i = 32767
+    return i.to_bytes(2, "big", signed=True)
+
+
+def _x16(v):
+    """温度 ℃ → 1/16℃ 计数；缺测返回 None。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if f != f else f * 16.0
+
+
+def _record_40(ts: str, f1, f2, f3, f4, t1, t2, t3, t4) -> bytes:
+    """一条读数 → 40 字节存储记录（8B 时间 + 16B 频率块 + 16B 温度块）。
+
+    频率/温度块各 16 字节：6B 标记 + 8B 数据（4 通道 int16）+ 2B 保留 0x00，
+    与 0x36 存储回读的 40 字节记录布局一致（解析端 ep.parse_storage36）。
+    """
+    freq = _REC_FREQ_MARKER + _i16(f1) + _i16(f2) + _i16(f3) + _i16(f4) + b"\x00\x00"
+    temp = _REC_TEMP_MARKER + _i16(_x16(t1)) + _i16(_x16(t2)) + _i16(_x16(t3)) + _i16(_x16(t4)) + b"\x00\x00"
+    return _ts_bcd8(ts) + freq + temp
+
+
+def _hex_line(raw: str) -> str:
+    t = str(raw or "").replace(" ", "").replace("\n", "")
+    if not t or len(t) % 2:
+        return ""
+    return " ".join(t[i:i + 2].upper() for i in range(0, len(t), 2))
+
+
+def _frame_155(mod: bytes, bid: bytes, addr: bytes, mirror: bytes) -> bytes:
+    """155 字节 0x36 存储回读帧：START 00 N 02 mod bid 0x36 addr mirror TAIL。
+
+    长度字段 N = 总长 - 7（帧头 START+00+N 不算），帧尾 5 字节固定。
+    """
+    head = b"\x00\x00\x02" + mod + bid + b"\x36" + addr
+    total = 5 + len(head) + len(mirror) + 5
+    return b"START" + b"\x00" + bytes([total - 7, 0x02]) + mod + bid \
+        + b"\x36" + addr + mirror + _RAW_TAIL
+
+
+def export_raw_frames(conn: sqlite3.Connection, out: Path | str,
+                      board: str | None = None, t0: str | None = None,
+                      t1: str | None = None, conds: list[dict] | None = None,
+                      type_code: int | None = None,
+                      include_replies: bool = True,
+                      include_samples: bool = True,
+                      max_frames: int = 50000) -> dict:
+    """把库里的原始报文反导出成十六进制文本（与原始 .txt 同格式，可再次导入/解析）。
+
+    两个来源：
+    ① reply 表 raw_hex —— 串口真实收到的原始帧（应答、采集、0x36 存储回读等）；
+    ② sample 表 —— 按解析值重编码成 155 字节 0x36 存储帧（3 条记录一帧）。
+    board/t0/t1/conds/type_code 与查询页一致；max_frames 防爆内存。
+    """
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    n_reply = 0
+    if include_replies:
+        sql = ("SELECT recv_ts, raw_hex, board_no FROM reply "
+               "WHERE raw_hex IS NOT NULL AND raw_hex != ''")
+        args: list = []
+        if board:
+            sql += " AND board_no = ?"
+            args.append(board)
+        if type_code is not None:
+            sql += " AND type_code = ?"
+            args.append(int(type_code))
+        if t0:
+            sql += " AND recv_ts >= ?"
+            args.append(t0)
+        if t1:
+            sql += " AND recv_ts <= ?"
+            args.append(t1)
+        sql += " ORDER BY recv_ts"
+        for r in conn.execute(sql, args).fetchall():
+            line = _hex_line(r["raw_hex"])
+            if line:
+                lines.append(line)
+                n_reply += 1
+                if max_frames and len(lines) >= max_frames:
+                    break
+
+    n_frame = 0
+    if include_samples and (not max_frames or len(lines) < max_frames):
+        where, args = _where(board, t0, t1, conds=conds, type_code=type_code)
+        sql = ("SELECT b.board_no, b.board_type, b.module, "
+               "COALESCE(b.board_full,'') AS board_full, "
+               "s.ts, s.f1, s.f2, s.f3, s.f4, s.t1, s.t2, s.t3, s.t4 "
+               "FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1" + where
+               + " ORDER BY b.board_no, s.ts")
+        buf: list[bytes] = []
+        cur_board: str | None = None
+        cur_mod = b""
+        cur_full = b""
+        cur_addr = b"\x00\x00\x10"
+
+        def flush() -> None:
+            nonlocal n_frame
+            mirror = b"".join(buf).ljust(128, b"\x45")[:128]
+            lines.append(_hex_line(_frame_155(cur_mod, cur_full, cur_addr, mirror).hex()))
+            n_frame += 1
+
+        for r in conn.execute(sql, args).fetchall():
+            if max_frames and len(lines) >= max_frames:
+                break
+            bno = r["board_no"]
+            if bno != cur_board:
+                if buf:
+                    flush()
+                    buf = []
+                cur_board = bno
+                code = int(r["board_type"]) if r["board_type"] not in (None, 0) else 0x04
+                if len(bno) >= 4 and len(bno) % 2 == 0:
+                    try:
+                        short = bytes.fromhex(bno[-4:])
+                    except ValueError:
+                        short = b"\x00\x00"
+                else:
+                    short = b"\x00\x00"
+                cur_full = bytes([code]) + b"\x00\x00\x00\x00" + short
+                if r["board_full"]:
+                    try:
+                        cur_full = bytes.fromhex(str(r["board_full"]).replace(" ", ""))
+                    except ValueError:
+                        pass
+                cur_mod = b"\x04\xd9\x17"
+                if r["module"]:
+                    try:
+                        cur_mod = bytes.fromhex(str(r["module"]).replace(" ", ""))
+                    except ValueError:
+                        pass
+                cur_full = cur_full[:7].ljust(7, b"\x00")
+                cur_mod = cur_mod[:3].ljust(3, b"\x00")
+            buf.append(_record_40(str(r["ts"]), r["f1"], r["f2"], r["f3"], r["f4"],
+                                  r["t1"], r["t2"], r["t3"], r["t4"]))
+            if len(buf) >= 3:
+                flush()
+                buf = []
+        if buf:
+            flush()
+
+    out.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return {"out": str(out), "reply_frames": n_reply, "sample_frames": n_frame,
+            "total": len(lines)}
