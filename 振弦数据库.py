@@ -87,6 +87,38 @@ def insert_reply(conn: sqlite3.Connection, reply: dict,
         conn.commit()
 
 
+def board_type_from_full(board_full: str | None) -> int | None:
+    """从 7 字节完整主板号（14 位 HEX）解析板类型。
+
+    主板号首字节就是传感器类型（04 应力应变、06 激光位移、09 裂缝、0C 倾角…），
+    所以数据库分组/筛选以主板号为准，而不是各导入入口带来的元数据。
+    短号（如 03AA / 0001）只是尾号，不能用来判断类型。
+    """
+    s = "".join(str(board_full or "").replace("0x", "").replace("0X", "").split())
+    s = s.upper()
+    if len(s) != 14:
+        return None
+    try:
+        code = int(s[:2], 16)
+    except ValueError:
+        return None
+    return code if 0x01 <= code <= 0x0C else None
+
+
+def normalize_board_types(conn: sqlite3.Connection, commit: bool = True) -> int:
+    """按主板号重新校正库里所有板的 board_type；返回改正的条数。"""
+    updates: list[tuple[int, int]] = []
+    for r in conn.execute("SELECT id, board_full, board_type FROM board").fetchall():
+        kind = board_type_from_full(r["board_full"])
+        if kind is not None and kind != r["board_type"]:
+            updates.append((kind, int(r["id"])))
+    for kind, bid in updates:
+        conn.execute("UPDATE board SET board_type=? WHERE id=?", (kind, bid))
+    if updates and commit:
+        conn.commit()
+    return len(updates)
+
+
 # ------------------------------------------------------------------ 连接
 def connect(path: Path | str) -> sqlite3.Connection:
     p = Path(path)
@@ -96,6 +128,7 @@ def connect(path: Path | str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     _ensure_column(conn, "board", "board_full", "TEXT")
+    normalize_board_types(conn)
     return conn
 
 
@@ -162,6 +195,7 @@ def merge_boards(conn: sqlite3.Connection, sources: list[str], target: str,
                             module=COALESCE(NULLIF(?, ''), module),
                             updated_at=? WHERE id=?""",
         (tid, tid, tid, board_full, module, now, tid))
+    normalize_board_types(conn, commit=False)
     row = conn.execute("SELECT n_rows FROM board WHERE id=?", (tid,)).fetchone()
     conn.commit()
     return {"target": target, "sources": sources, "moved": moved,
@@ -216,7 +250,9 @@ def _import_one(conn: sqlite3.Connection, df: pd.DataFrame, key: str,
 
     # 同一块板的 155 文件解析（短号）与实时/64 字节（完整板号）可能写法不同；
     # 若库中已有完整板号对应的板，沿用它的 board_no，避免再建一个「0004」。
-    full = (meta.get("board_full") or "").strip()
+    full = "".join(str(meta.get("board_full") or "").replace("0x", "")
+                   .replace("0X", "").split()).upper()
+    kind = board_type_from_full(full) or meta.get("board_type")
     if full:
         hit = conn.execute(
             "SELECT board_no FROM board WHERE board_full=? ORDER BY n_rows DESC, id LIMIT 1",
@@ -228,17 +264,18 @@ def _import_one(conn: sqlite3.Connection, df: pd.DataFrame, key: str,
         cur = conn.execute(
             "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
             "VALUES (?,?,?,?,?)",
-            (key, meta.get("board_type"), meta.get("module"),
-             meta.get("board_full") or None, now))
+            (key, kind, meta.get("module"),
+             full or None, now))
         board_id = cur.lastrowid
     else:
         board_id = row["id"]
-        if meta.get("board_full"):
+        if full:
             # 同 upsert_rows：完整板号以最近一次导入为准，不保留首次看到的旧值
             conn.execute(
                 "UPDATE board SET board_full=?, "
-                "module=COALESCE(NULLIF(?, ''), module) WHERE id=?",
-                (meta["board_full"], meta.get("module") or "", board_id))
+                "module=COALESCE(NULLIF(?, ''), module), "
+                "board_type=COALESCE(?, board_type) WHERE id=?",
+                (full, meta.get("module") or "", kind, board_id))
             conn.commit()
 
     cols = ["ts", "f1", "f2", "f3", "f4", "t1", "t2", "t3", "t4", "note"]
@@ -302,7 +339,7 @@ def upsert_rows(conn: sqlite3.Connection, per_board: dict[str, list[tuple]],
         r = conn.execute("SELECT id FROM board WHERE board_no=?", (dev,)).fetchone()
         if r is None:
             # 板号 7 字节的首字节就是传感器类型（04 应力应变、09 裂缝…）
-            kind = int(full[:2], 16) if len(full) >= 2 else None
+            kind = board_type_from_full(full)
             cur = conn.execute(
                 "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
                 "VALUES (?,?,?,?,?)",
@@ -317,7 +354,7 @@ def upsert_rows(conn: sqlite3.Connection, per_board: dict[str, list[tuple]],
                     "UPDATE board SET board_full=COALESCE(NULLIF(?, ''), board_full), "
                     "module=COALESCE(NULLIF(?, ''), module), "
                     "board_type=COALESCE(?, board_type) WHERE id=?",
-                    (full, mod, int(full[:2], 16) if len(full) >= 2 else None, bid))
+                    (full, mod, board_type_from_full(full), bid))
         before = conn.total_changes
         conn.executemany(
             "INSERT OR IGNORE INTO sample(board_id, ts, f1,f2,f3,f4,t1,t2,t3,t4, note, src) "
@@ -832,19 +869,21 @@ def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = 
                 cur = conn.execute("SELECT id FROM board WHERE board_no=?",
                                    (b["board_no"],)).fetchone()
                 if cur is None:
+                    kind = board_type_from_full(b["board_full"]) or b["board_type"]
                     nid = conn.execute(
                         "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
                         "VALUES (?,?,?,?,?)",
-                        (b["board_no"], b["board_type"], b["module"], b["board_full"], now)
+                        (b["board_no"], kind, b["module"], b["board_full"], now)
                     ).lastrowid
                     id_map[b["board_no"]] = int(nid)
                 else:
                     id_map[b["board_no"]] = int(cur["id"])
+                    kind = board_type_from_full(b["board_full"]) or b["board_type"]
                     conn.execute(
                         "UPDATE board SET board_type=COALESCE(board_type, ?), "
                         "module=COALESCE(module, ?), board_full=COALESCE(board_full, ?) "
                         "WHERE id=?",
-                        (b["board_type"], b["module"], b["board_full"], cur["id"]))
+                        (kind, b["module"], b["board_full"], cur["id"]))
 
             before = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
             for board_no, new_id in id_map.items():
@@ -856,6 +895,7 @@ def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = 
                     "WHERE b.board_no = ?",
                     (new_id, label, board_no))
             after = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+            normalize_board_types(conn, commit=False)
             conn.commit()
         finally:
             conn.execute("DETACH DATABASE pack")

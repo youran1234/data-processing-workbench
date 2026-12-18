@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.39 · 2026-12-18"
+APP_VERSION = "v1.40 · 2026-12-18"
 
 import pandas as pd  # noqa: E402
 
@@ -48,8 +48,27 @@ import ai_bridge  # noqa: E402
 import eventlog  # noqa: E402
 import 升级 as upg  # noqa: E402
 import 功能测试 as ft  # noqa: E402
+import 项目管理 as pm  # noqa: E402
 
 EVENT_LOG = eventlog.init(APP_DIR / "事件日志", app_name=APP_NAME, version=APP_VERSION)
+
+# 当前项目目录（v1.40）：默认项目=APP_DIR（兼容旧版数据），
+# 新建项目=APP_DIR/项目/<项目名>/；由 App 切换时更新。
+PROJECT_DIR = APP_DIR
+PROJECT_NAME = pm.DEFAULT_NAME
+
+
+def _project_db() -> Path:
+    """当前项目的数据库路径（项目目录/数据库/振弦库.db）。"""
+    return PROJECT_DIR / "数据库" / "振弦库.db"
+
+
+def _active_project_root() -> Path:
+    """不依赖 App 的 CLI/自检用：读取注册表中的当前项目目录。"""
+    try:
+        return pm.ProjectStore(APP_DIR).active_path()
+    except Exception:
+        return APP_DIR
 
 CH_COLORS = {"CH1": "#1F4E78", "CH2": "#C00000", "CH3": "#548235", "CH4": "#BF8F00"}
 CH_TEMP = "#A9C6A2"
@@ -120,6 +139,14 @@ class App(tk.Tk):
         self.configure(bg=BG)
         self.demo = demo
 
+        # ---- 项目（v1.40）：左侧项目列表 + 每项目独立数据库/采集数据目录
+        self.project_store = pm.ProjectStore(APP_DIR)
+        self.projects = self.project_store.projects
+        self.var_foot = tk.StringVar(value="就绪")
+        self.var_foot_dir = tk.StringVar(value="")
+        self.var_project = tk.StringVar(value="")
+        self._set_project_globals(self.project_store.active_project())
+
         style = ttk.Style(self)
         try:
             style.theme_use("clam")
@@ -140,17 +167,19 @@ class App(tk.Tk):
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
         ttk.Button(bar, text="⚙ 设置", command=self.open_settings).pack(side="right")
 
-        nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=10, pady=(6, 4))
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=10, pady=(6, 4))
+        self._build_project_sidebar(wrap)
+        nb = ttk.Notebook(wrap)
+        nb.pack(side="left", fill="both", expand=True)
 
-        self.var_foot = tk.StringVar(value="就绪")
         foot = tk.Frame(self, bg=BG)
         foot.pack(fill="x", padx=14, pady=(0, 8))
         tk.Label(foot, text=APP_VERSION, bg=BG, fg="#0B5FA5", font=("Microsoft YaHei UI", 8, "bold")
                  ).pack(side="left", padx=(0, 10))
         tk.Label(foot, textvariable=self.var_foot, bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
                  ).pack(side="left")
-        tk.Label(foot, text=f"数据目录：{APP_DIR}"[:110], bg=BG, fg=SUB,
+        tk.Label(foot, textvariable=self.var_foot_dir, bg=BG, fg=SUB,
                  font=("Microsoft YaHei UI", 8)).pack(side="right")
 
         self.tab_mon = MonitorTab(nb, self)
@@ -170,7 +199,134 @@ class App(tk.Tk):
         self.log_event("INFO", "app", "app.started",
                        f"振弦工作台启动 {APP_VERSION}",
                        {"data_dir": str(APP_DIR), "frozen": bool(getattr(sys, "frozen", False)),
-                        "python": sys.version.split()[0]})
+                        "python": sys.version.split()[0],
+                        "project": PROJECT_NAME, "project_dir": str(PROJECT_DIR)})
+
+    def _set_project_globals(self, rec: dict) -> None:
+        """更新当前项目（模块级 PROJECT_DIR 供各页/采集/数据库路径使用）。"""
+        global PROJECT_DIR, PROJECT_NAME
+        self.current_project = rec
+        PROJECT_DIR = self.project_store.path_of(rec)
+        PROJECT_NAME = rec["name"]
+        try:
+            PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+            (PROJECT_DIR / "数据库").mkdir(parents=True, exist_ok=True)
+            (PROJECT_DIR / "数据").mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        if hasattr(self, "var_foot_dir"):
+            self.var_foot_dir.set(f"项目：{PROJECT_NAME}　目录：{PROJECT_DIR}")
+        if hasattr(self, "var_project"):
+            self.var_project.set(f"{PROJECT_NAME}\n{PROJECT_DIR}")
+
+    def _build_project_sidebar(self, parent: tk.Misc) -> None:
+        side = tk.Frame(parent, bg=BG, width=172)
+        side.pack(side="left", fill="y", padx=(0, 8))
+        side.pack_propagate(False)
+        tk.Label(side, text="项目", bg=BG, fg=INK,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(2, 2))
+        box = tk.Frame(side, bg=CARD, highlightbackground=GRID, highlightthickness=1)
+        box.pack(fill="both", expand=True)
+        self.lb_projects = tk.Listbox(
+            box, font=("Microsoft YaHei UI", 10), bg=CARD, fg=INK,
+            selectbackground="#1F4E78", selectforeground="white",
+            relief="flat", activestyle="none", exportselection=False)
+        self.lb_projects.pack(fill="both", expand=True, padx=4, pady=4)
+        self.lb_projects.bind("<<ListboxSelect>>", self._project_selected)
+        ttk.Button(side, text="＋ 新建项目", command=self.new_project).pack(fill="x", pady=(6, 2))
+        ttk.Button(side, text="打开项目目录", command=self.open_project_dir).pack(fill="x", pady=(0, 4))
+        tk.Label(side, textvariable=self.var_project, bg=BG, fg=SUB,
+                 font=("Microsoft YaHei UI", 8), justify="left",
+                 wraplength=166).pack(anchor="w", padx=2)
+        self._reload_projects()
+
+    def _reload_projects(self) -> None:
+        if not hasattr(self, "lb_projects"):
+            return
+        self.lb_projects.delete(0, "end")
+        for p in self.project_store.projects:
+            self.lb_projects.insert("end", p["name"])
+        self._sync_project_list()
+
+    def _sync_project_list(self) -> None:
+        if not hasattr(self, "lb_projects"):
+            return
+        self.lb_projects.selection_clear(0, "end")
+        for i, p in enumerate(self.project_store.projects):
+            if p["id"] == self.current_project["id"]:
+                self.lb_projects.selection_set(i)
+                self.lb_projects.activate(i)
+                self.lb_projects.see(i)
+                break
+
+    def _project_selected(self, _event=None) -> None:
+        if getattr(self, "_project_switching", False):
+            return
+        try:
+            sel = self.lb_projects.curselection()
+            if not sel:
+                return
+            rec = self.project_store.projects[sel[0]]
+            if rec["id"] == self.current_project["id"]:
+                return
+            self.switch_project(rec["id"])
+        except Exception:
+            pass
+
+    def switch_project(self, pid: str) -> None:
+        """切换当前项目：先停采集并落盘，再切换数据库/数据目录并刷新各页。"""
+        rec = self.project_store.get(pid)
+        if rec is None or rec["id"] == self.current_project["id"]:
+            return
+        self._project_switching = True
+        try:
+            if getattr(self.tab_mon, "worker", None) is not None:
+                self.tab_mon.stop_worker()
+            self.project_store.set_active(pid)
+            old = self.current_project
+            self._set_project_globals(rec)
+            self._reload_projects()
+            try:
+                self.tab_mon._db_count_cache = None
+            except Exception:
+                pass
+            try:
+                self.tab_db.set_project_db(_project_db())
+            except Exception:
+                pass
+            self.say(f"已切换到项目：{PROJECT_NAME}（{PROJECT_DIR}）")
+            self.log_event("INFO", "project", "project.switch",
+                           f"切换项目：{PROJECT_NAME}",
+                           {"from": old.get("name"), "project": PROJECT_NAME,
+                            "dir": str(PROJECT_DIR), "database": str(_project_db())})
+        finally:
+            self._project_switching = False
+            self._sync_project_list()
+
+    def new_project(self) -> None:
+        name = simpledialog.askstring(
+            "新建项目", "输入项目名称：\n（将创建独立目录、数据库和采集数据目录）",
+            parent=self)
+        if name is None:
+            return
+        try:
+            rec = self.project_store.create(name)
+        except Exception as exc:
+            messagebox.showwarning("新建项目", str(exc), parent=self)
+            return
+        self.projects = self.project_store.projects
+        self._reload_projects()
+        self.switch_project(rec["id"])
+        self.log_event("INFO", "project", "project.create",
+                       f"新建项目：{rec['name']}",
+                       {"project": rec["name"], "dir": str(self.project_store.path_of(rec))})
+
+    def open_project_dir(self) -> None:
+        try:
+            PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(PROJECT_DIR))
+        except Exception as exc:
+            messagebox.showerror("打开项目目录", str(exc), parent=self)
 
     def _on_tab(self, _event=None) -> None:
         try:
@@ -197,6 +353,8 @@ class App(tk.Tk):
         ctx: dict = {
             "app_version": APP_VERSION,
             "data_dir": str(APP_DIR),
+            "project": {"name": PROJECT_NAME, "dir": str(PROJECT_DIR),
+                        "database": str(_project_db())},
             "event_log_dir": str(EVENT_LOG.log_dir),
         }
         try:
@@ -243,14 +401,14 @@ class App(tk.Tk):
         except Exception:                        # noqa: BLE001
             pass
         try:
-            conn = db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+            conn = db.connect(str(_project_db()))
             try:
                 boards = [dict(r) for r in conn.execute(
                     "SELECT board_no, board_type, module, n_rows, first_ts, last_ts "
                     "FROM board ORDER BY n_rows DESC LIMIT 30")]
             finally:
                 conn.close()
-            ctx["database"] = {"path": str(APP_DIR / "数据库" / "振弦库.db"),
+            ctx["database"] = {"path": str(_project_db()),
                                "boards": boards}
         except Exception:                        # noqa: BLE001
             pass
@@ -460,7 +618,7 @@ class MonitorTab(ttk.Frame):
         key = (dev or "").strip().upper()
         full = key if len(key) == 14 else ""
         try:
-            conn = db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+            conn = db.connect(str(_project_db()))
             row = conn.execute(
                 "SELECT COALESCE(SUM(n_rows),0) FROM board WHERE board_no=? OR board_full=?",
                 (key, full)).fetchone()
@@ -483,7 +641,7 @@ class MonitorTab(ttk.Frame):
         short = (last.get("dev") or "").strip().upper().replace("0X", "")
         if len(full) != 14 and short:
             try:
-                conn = db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+                conn = db.connect(str(_project_db()))
                 try:
                     full = (db.board_full_id(conn, short) or "").strip().upper()
                 finally:
@@ -507,7 +665,7 @@ class MonitorTab(ttk.Frame):
         mod = (last.get("mod") or "").strip().upper()
         if not mod and (full or short):
             try:
-                conn = db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+                conn = db.connect(str(_project_db()))
                 try:
                     row = conn.execute(
                         "SELECT module FROM board WHERE board_full=? OR board_no=? LIMIT 1",
@@ -1061,7 +1219,7 @@ class MonitorTab(ttk.Frame):
     def _db_type_of_short(self, short_hex: str) -> int | None:
         """库里用短号（板号最后 2 字节）反查唯一的完整板号类型。"""
         try:
-            conn = db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+            conn = db.connect(str(_project_db()))
             try:
                 rows = conn.execute(
                     "SELECT DISTINCT board_type FROM board WHERE board_no=?",
@@ -1101,7 +1259,7 @@ class MonitorTab(ttk.Frame):
     def _db_module(self, board: bytes) -> str:
         """库里存过这块板就用它的通讯模块，省得猜第 3 字节。"""
         try:
-            conn = db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+            conn = db.connect(str(_project_db()))
             try:
                 row = conn.execute(
                     "SELECT module FROM board WHERE board_full=?", (board.hex().upper(),)
@@ -1417,10 +1575,10 @@ class MonitorTab(ttk.Frame):
             "· 选的 COM 号和实际不一致，点「刷新」重选")
 
     def _new_recorder(self) -> monitor.Recorder:
-        out_dir = APP_DIR / "数据"
-        out_dir.mkdir(exist_ok=True)
+        out_dir = PROJECT_DIR / "数据"
+        out_dir.mkdir(parents=True, exist_ok=True)
         csv_path = out_dir / f"采集_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"
-        db_path = str(APP_DIR / "数据库" / "振弦库.db") if self.var_db.get() else None
+        db_path = str(_project_db()) if self.var_db.get() else None
         self.rec = monitor.Recorder(str(csv_path), db_path=db_path)
         return self.rec
 
@@ -1648,7 +1806,7 @@ class MonitorTab(ttk.Frame):
             if not short:
                 return
             try:
-                conn = db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+                conn = db.connect(str(_project_db()))
                 full = (db.board_full_id(conn, short) or "").upper()
                 conn.close()
             except Exception:               # noqa: BLE001
@@ -1681,7 +1839,7 @@ class MonitorTab(ttk.Frame):
             return
         self.var_meta.set(
             f"存盘 {os.path.basename(self.rec.csv_path)}　｜　入 库 {self.rec.db_written:,} 条　｜　"
-            f"每 5 秒刷新一次，数据目录 {APP_DIR}")
+        f"每 5 秒刷新一次，项目 {PROJECT_NAME}　数据目录 {PROJECT_DIR}")
 
     def rows(self) -> list[dict]:
         if not self.rec:
@@ -2539,7 +2697,7 @@ class DatabaseTab(ttk.Frame):
     def __init__(self, master, app: "App"):
         super().__init__(master, padding=10)
         self.app = app
-        self.db_path = APP_DIR / "数据库" / "振弦库.db"
+        self.db_path = _project_db()
         try:
             self.conn = db.connect(self.db_path)
         except Exception as exc:
@@ -2673,6 +2831,25 @@ class DatabaseTab(ttk.Frame):
         self.refresh()
 
     # ---------------------------------------------------------------- 动作
+    def set_project_db(self, db_path) -> None:
+        """v1.40：切换项目时重连到该项目自己的数据库并刷新界面。"""
+        try:
+            if self.conn is not None:
+                self.conn.close()
+        except Exception:
+            pass
+        self.db_path = Path(db_path)
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = db.connect(self.db_path)
+        except Exception as exc:
+            self.conn = None
+            messagebox.showerror("数据库打不开", f"{self.db_path}\n\n{exc}", parent=self)
+            return
+        self.var_type.set("全部类型")
+        self.filt = {"t0": None, "t1": None, "conds": []}
+        self.refresh()
+
     def merge_selected(self) -> None:
         """把选中的多块板并成一块（同一块板换了模块/固件，板号写法不同时用）。
 
@@ -2796,7 +2973,7 @@ class DatabaseTab(ttk.Frame):
                 sel_iid = iid
         scope = "" if not tcode else f"（{self.var_type.get()}）"
         self.var_stat.set(
-            f"{st['boards']} 块板 / {st['rows']:,} 条　"
+            f"项目「{PROJECT_NAME}」　{st['boards']} 块板 / {st['rows']:,} 条　"
             f"{str(st['first'])[:19]} → {str(st['last'])[:19]}{scope}")
         self.tree.selection_set(sel_iid)
         self.tree.focus(sel_iid)
@@ -3336,7 +3513,9 @@ def _fmt(v, nd: int = 0) -> str:
 
 def _batch_import(paths: list[str]) -> int:
     """无界面批量入库：把结果写到 导入日志.txt，方便定时任务或脚本调用。"""
-    conn = db.connect(APP_DIR / "数据库" / "振弦库.db")
+    proj_root = _active_project_root()
+    db_file = pm.project_db_path(proj_root)
+    conn = db.connect(db_file)
     lines, new_total = [], 0
     try:
         for p in paths:
@@ -3362,12 +3541,12 @@ def _batch_import(paths: list[str]) -> int:
     finally:
         conn.close()
     st = {}
-    conn = db.connect(APP_DIR / "数据库" / "振弦库.db")
+    conn = db.connect(db_file)
     try:
         st = db.stats(conn)
     finally:
         conn.close()
-    txt = (f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} 批量导入 {len(paths)} 个文件，"
+    txt = (f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} 批量导入 {len(paths)} 个文件（项目目录 {proj_root}），"
            f"新增 {new_total} 条；库内 {st.get('boards')} 块板 / {st.get('rows')} 条\n"
            + "\n".join(lines) + "\n")
     with open(APP_DIR / "导入日志.txt", "a", encoding="utf-8") as fh:
@@ -3386,14 +3565,14 @@ def _uninstall() -> int:
 
     root = tk.Tk()
     root.withdraw()
-    db_file = APP_DIR / "数据库" / "振弦库.db"
+    db_file = pm.project_db_path(APP_DIR)
     keep_db = True
     if db_file.exists():
         keep_db = messagebox.askyesno(
             "卸载振弦工作台",
             f"要卸载振弦工作台（{APP_DIR}）吗？\n\n"
             f"数据库里现在有你的历史数据：\n{db_file}\n\n"
-            "点「是」＝只删程序，数据库保留（推荐，重装后还能接着用）。\n"
+            "点「是」＝只删程序，数据库/数据/项目目录保留（推荐，重装后还能接着用）。\n"
             "点「否」＝取消卸载。")
     else:
         keep_db = messagebox.askyesno("卸载振弦工作台", f"要卸载振弦工作台（{APP_DIR}）吗？")
@@ -3422,7 +3601,7 @@ def _uninstall() -> int:
     messagebox.showinfo("卸载", "程序文件正在删除，窗口会自动关闭。\n数据库已保留在原处。")
     root.destroy()
 
-    # 自己删自己：写一个 bat，等本进程退出后删掉除「数据库」以外的所有内容
+    # 自己删自己：写一个 bat，等本进程退出后删掉程序，保留数据库与项目/采集数据
     import tempfile
     target = str(APP_DIR)
     bat = Path(tempfile.gettempdir()) / "vw_uninstall.bat"
@@ -3430,7 +3609,7 @@ def _uninstall() -> int:
         "@echo off\r\n"
         "timeout /t 2 >nul\r\n"
         f'attrib -r -h -s "{target}\\*" /s /d >nul 2>&1\r\n'
-        f'for /d %%d in ("{target}\\*") do if /i not "%%~nxd"=="数据库" rd /s /q "%%d"\r\n'
+        f'for /d %%d in ("{target}\\*") do if /i not "%%~nxd"=="数据库" if /i not "%%~nxd"=="项目" if /i not "%%~nxd"=="数据" rd /s /q "%%d"\r\n'
         f'del /f /q "{target}\\*" >nul 2>&1\r\n'
         f'del /f /q "%~f0"\r\n',
         encoding="gbk")
@@ -5375,7 +5554,7 @@ class AITab(ttk.Frame):
 
     # ------------------------------------------------------------ 数据
     def _db(self):
-        return db.connect(str(APP_DIR / "数据库" / "振弦库.db"))
+        return db.connect(str(_project_db()))
 
     def refresh(self) -> None:
         """切到本页时刷新板号下拉。"""
@@ -6244,6 +6423,13 @@ def _selftest() -> int:
     """
     lines = [f"APP_DIR  = {APP_DIR}", f"version  = {APP_VERSION}"]
     code = 0
+    try:
+        st = pm.ProjectStore(APP_DIR)
+        lines.append(f"[OK]   项目       {st.active_project().get('name')}　{st.active_path()}")
+        lines.append(f"[OK]   项目数据库 {st.active_db_path()}")
+    except Exception as e:                          # noqa: BLE001
+        code = 1
+        lines.append(f"[FAIL] 项目列表   {type(e).__name__}: {e}")
     for mod, label in (("serial", "pyserial"), ("serial.tools.list_ports", "串口枚举"),
                        ("openpyxl", "openpyxl"), ("sqlite3", "sqlite3"),
                        ("tkinter", "tkinter")):
@@ -6261,7 +6447,7 @@ def _selftest() -> int:
         code = 1
         lines.append(f"[FAIL] 串口列表   {type(e).__name__}: {e}")
     try:
-        lines.append(f"[OK]   数据库     {APP_DIR / '数据库' / '振弦库.db'}")
+        lines.append(f"[OK]   数据库     {_active_project_root() / '数据库' / '振弦库.db'}")
     except Exception as e:                          # noqa: BLE001
         lines.append(f"[FAIL] 数据库     {e}")
     text = "\n".join(lines) + "\n"
@@ -6555,7 +6741,7 @@ class LogTab(ttk.Frame):
         parts = [
             f"# {APP_NAME} 诊断摘要（{APP_VERSION}）",
             f"时间：{dt.datetime.now().astimezone().isoformat(timespec='seconds')}",
-            f"数据目录：{APP_DIR}",
+            f"项目：{PROJECT_NAME}　数据目录：{PROJECT_DIR}",
             f"日志目录：{EVENT_LOG.log_dir}（写入状态：{EVENT_LOG.write_error or '正常'}）",
             "",
             "## 当前现场状态（已去掉 API Key）",

@@ -27,7 +27,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "振弦工作台"
-APP_VERSION = "1.39"
+APP_VERSION = "1.40"
 APP_EXE = "振弦工作台.exe"
 PAYLOAD = "_payload.zip"
 UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}"
@@ -288,17 +288,17 @@ def silent_install(target: Path) -> int:
                 if top in {"数据库", "数据", "事件日志", "输出", "升级缓存"}:
                     continue            # 升级时绝不覆盖数据目录
                 zf.extract(m, target)
+        _make_shortcut(Path(os.path.expanduser("~")) / "Desktop" / f"{APP_NAME}.lnk",
+                       target / APP_EXE, target)
+        start = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs"
+        _make_shortcut(start / f"{APP_NAME}.lnk", target / APP_EXE, target)
+        size_kb = int(sum(p.stat().st_size for p in target.rglob("*") if p.is_file()) / 1024)
+        _write_registry(target, size_kb)
     except Exception:
         with open(target / "安装器错误.log", "a", encoding="utf-8") as fh:
             fh.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} target={target}\n")
             fh.write(traceback.format_exc() + "\n")
         raise
-    _make_shortcut(Path(os.path.expanduser("~")) / "Desktop" / f"{APP_NAME}.lnk",
-                   target / APP_EXE, target)
-    start = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs"
-    _make_shortcut(start / f"{APP_NAME}.lnk", target / APP_EXE, target)
-    size_kb = int(sum(p.stat().st_size for p in target.rglob("*") if p.is_file()) / 1024)
-    _write_registry(target, size_kb)
     return 0
 
 
@@ -307,7 +307,16 @@ if __name__ == "__main__":
         try:
             raise SystemExit(silent_install(Path(sys.argv[2])))
         except Exception:
-            sys.stderr.write(traceback.format_exc())
+            msg = traceback.format_exc()
+            if sys.stderr is not None:
+                sys.stderr.write(msg)
+            try:
+                target = Path(sys.argv[2])
+                target.mkdir(parents=True, exist_ok=True)
+                with open(target / "安装器错误.log", "a", encoding="utf-8") as fh:
+                    fh.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} silent fatal\n")
+                    fh.write(msg + "\n")
+            except Exception:
+                pass
             raise
     Setup().mainloop()
-
