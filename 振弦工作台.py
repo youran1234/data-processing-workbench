@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.40 · 2026-12-18"
+APP_VERSION = "v1.41 · 2026-12-23"
 
 import pandas as pd  # noqa: E402
 
@@ -49,6 +49,7 @@ import eventlog  # noqa: E402
 import 升级 as upg  # noqa: E402
 import 功能测试 as ft  # noqa: E402
 import 项目管理 as pm  # noqa: E402
+import utc_config as uc  # noqa: E402
 
 EVENT_LOG = eventlog.init(APP_DIR / "事件日志", app_name=APP_NAME, version=APP_VERSION)
 
@@ -188,12 +189,14 @@ class App(tk.Tk):
         self.tab_db = DatabaseTab(nb, self)
         self.tab_ai = AITab(nb, self)
         self.tab_log = LogTab(nb, self)
+        self.tab_utc = UTCConfigTab(nb, self)
         nb.add(self.tab_mon, text="① 实时监测")
         nb.add(self.tab_parse, text="② 文件解析")
         nb.add(self.tab_cmp, text="③ 多文件对比")
         nb.add(self.tab_db, text="④ 数据库")
         nb.add(self.tab_ai, text="⑤ AI 分析")
         nb.add(self.tab_log, text="⑥ 事件日志")
+        nb.add(self.tab_utc, text="⑦ UTC 配置")
         nb.bind("<<NotebookTabChanged>>", self._on_tab)
         self.nb = nb
         self.log_event("INFO", "app", "app.started",
@@ -337,6 +340,8 @@ class App(tk.Tk):
                 self.tab_ai.refresh()
             elif idx == 5:
                 self.tab_log.refresh()
+            elif idx == 6:
+                self.tab_utc.on_shown()
         except Exception:
             pass
 
@@ -464,6 +469,7 @@ class MonitorTab(ttk.Frame):
         self.app = app
         self.rec = None
         self.worker = None
+        self._serial_source = ""      # console / utc / replay（v1.41 共享串口）
         self._hover = None
         self._tx_queue: list[bytes] = []
         self._tx_total = 0
@@ -1047,9 +1053,21 @@ class MonitorTab(ttk.Frame):
         # 0x36 区间读（155 字节）等数据块必须完整落盘，否则事后无法从日志解析；
         # 界面只显示最近 2000 行，完整 HEX 行不会无限占用控件。
         text = " ".join(f"{b:02X}" for b in data)
-        self.after(0, lambda: self.log(direction, text))
+        utc_tab = getattr(self.app, "tab_utc", None)
+        if utc_tab is not None:
+            try:
+                utc_tab.feed_serial(direction, data)   # 线程安全入队，供 UTC 页共享显示
+            except Exception:                           # noqa: BLE001
+                pass
+        try:
+            self.after(0, lambda: self.log(direction, text))
+        except Exception:                               # noqa: BLE001
+            pass
         if direction == "RX" and self.rules:
-            self.after(0, lambda: self._feed_auto(data))
+            try:
+                self.after(0, lambda: self._feed_auto(data))
+            except Exception:                           # noqa: BLE001
+                pass
 
     def clear_log(self) -> None:
         self.log_text.delete("1.0", "end")
@@ -1560,6 +1578,13 @@ class MonitorTab(ttk.Frame):
         self.var_state.set("已停止")
         self.dot.configure(fg="#9CA3AF")
         self.update_meta()
+        self._serial_source = ""
+        utc_tab = getattr(self.app, "tab_utc", None)
+        if utc_tab is not None:
+            try:
+                utc_tab.on_serial_closed()
+            except Exception:                       # noqa: BLE001
+                pass
         self.app.say("已停止采集")
 
     def _port_error(self, err: str) -> None:
@@ -1574,11 +1599,12 @@ class MonitorTab(ttk.Frame):
             "· 设备没插好或驱动没装（设备管理器里看 COM 号）\n"
             "· 选的 COM 号和实际不一致，点「刷新」重选")
 
-    def _new_recorder(self) -> monitor.Recorder:
+    def _new_recorder(self, prefix: str = "采集", db_enabled: bool | None = None) -> monitor.Recorder:
         out_dir = PROJECT_DIR / "数据"
         out_dir.mkdir(parents=True, exist_ok=True)
-        csv_path = out_dir / f"采集_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"
-        db_path = str(_project_db()) if self.var_db.get() else None
+        csv_path = out_dir / f"{prefix}_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"
+        use_db = bool(self.var_db.get()) if db_enabled is None else bool(db_enabled)
+        db_path = str(_project_db()) if use_db else None
         self.rec = monitor.Recorder(str(csv_path), db_path=db_path)
         return self.rec
 
@@ -1597,40 +1623,38 @@ class MonitorTab(ttk.Frame):
         except Exception:                         # noqa: BLE001
             pass
 
-    def start_serial(self) -> None:
-        rec = self._new_recorder()
-        port = self.var_port.get().strip()
+    def send_raw(self, payload: bytes, *, source: str = "UTC") -> bool:
+        """UTC 页/高级调用：原样发送一包字节（不按协议帧拆分）到当前共享串口。"""
+        if not (self.worker and self.worker.is_alive()):
+            return False
+        self.worker.send(payload)
         try:
-            baud = int(self.var_baud.get())
-        except ValueError:
-            messagebox.showerror("参数错误", "波特率要是整数")
-            self.app.log_event("ERROR", "serial", "serial.params_invalid",
-                               "串口参数错误：波特率不是整数", {"baud": self.var_baud.get()})
-            return
-        parity = {"None": "N", "Even": "E", "Odd": "O", "Mark": "M", "Space": "S"}[
-            self.var_parity.get()]
-        try:
-            dbits = int(self.var_dbits.get())
-            stop = float(self.var_stop.get())
-        except ValueError:
-            messagebox.showerror("参数错误", "数据位/停止位不对")
-            self.app.log_event("ERROR", "serial", "serial.params_invalid",
-                               "串口参数错误：数据位/停止位不对",
-                               {"dbits": self.var_dbits.get(), "stop": self.var_stop.get()})
-            return
-        if not port:
-            messagebox.showwarning("没选串口", "先在下拉框里选一个 COM 口（没有就点「刷新」）。")
-            self.app.log_event("WARNING", "serial", "serial.port_empty", "没有选择串口端口")
-            return
+            self.app.log_event("INFO", "serial", "serial.tx_user",
+                               f"发送 {len(payload)} 字节（{source}）",
+                               payload.hex(" ").upper())
+        except Exception:                           # noqa: BLE001
+            pass
+        self.app.say(f"已发送 {len(payload)} 字节")
+        return True
+
+    def _launch_serial(self, port: str, baud: int, dbits: int, parity: str,
+                       stop: float, flow: str, *, dtr: bool | None = None,
+                       rts: bool | None = None, source: str = "console",
+                       prefix: str = "采集",
+                       db_enabled: bool | None = None) -> bool:
+        """打开共享串口（v1.41：控制台与 UTC 配置页共用同一个 SerialWorker）。"""
+        rec = self._new_recorder(prefix=prefix, db_enabled=db_enabled)
+        self._serial_source = source
         self.app.log_event("INFO", "serial", "serial.connect_requested",
-                           f"开始连接串口 {port} @ {baud} {dbits}{parity}{self.var_stop.get()}",
+                           f"开始连接串口 {port} @ {baud} {dbits}{parity}{stop:g}",
                            {"port": port, "baud": baud, "bytesize": dbits,
                             "parity": parity, "stopbits": stop,
-                            "flow": self.var_flow.get()})
+                            "flow": flow, "dtr": dtr, "rts": rts, "source": source})
         self.worker = monitor.SerialWorker(rec, port, baud, bytesize=dbits,
                                            parity=parity, stopbits=stop,
-                                           rtscts=(self.var_flow.get() == "RTS/CTS"),
-                                           xonxoff=(self.var_flow.get() == "XON/XOFF"),
+                                           rtscts=(flow == "RTS/CTS"),
+                                           xonxoff=(flow == "XON/XOFF"),
+                                           dtr=dtr, rts=rts,
                                            log=self._on_serial_io,
                                            event_cb=self._serial_event,
                                            reply_cb=self._serial_reply)
@@ -1645,17 +1669,67 @@ class MonitorTab(ttk.Frame):
             self.app.log_event("ERROR", "serial", "serial.open_timeout",
                                f"打开串口 {port} 超时（3 秒内没打开端口）", port=port)
             self._port_error("超时（3 秒内没打开端口）")
-            return
+            return False
         if self.worker.error:
             err = self.worker.error
             self.stop_worker()
             self._port_error(err)          # 放在 stop_worker 之后，免得被"已停止"覆盖
-            return
-        self.var_state.set(self.rec.status if self.rec else "已连接")
+            return False
+        if source == "utc":
+            self.var_state.set(f"UTC 已连接 {port}")
+        else:
+            self.var_state.set(self.rec.status if self.rec else "已连接")
         self.dot.configure(fg="#16A34A")
-        self.log("info", f"打开串口 {port} @ {baud} {dbits}{parity}{self.var_stop.get()}"
-                         f" 流控 {self.var_flow.get()}，存盘 {os.path.basename(rec.csv_path)}")
-        self.app.say(f"开始采集 {port} @ {baud}，存盘 {rec.csv_path}")
+        mode_txt = "（UTC 配置模式）" if source == "utc" else ""
+        self.log("info", f"打开串口 {port}{mode_txt} @ {baud} {dbits}{parity}{stop:g}"
+                         f" 流控 {flow}，存盘 {os.path.basename(rec.csv_path)}")
+        self.app.say(f"{'UTC 配置端口已打开' if source == 'utc' else '开始采集'} {port} @ {baud}，"
+                     f"存盘 {rec.csv_path}")
+        return True
+
+    def start_serial(self) -> bool:
+        """控制台「开始采集」：按主页串口参数打开（采集模式）。"""
+        port = self.var_port.get().strip()
+        try:
+            baud = int(self.var_baud.get())
+        except ValueError:
+            messagebox.showerror("参数错误", "波特率要是整数")
+            self.app.log_event("ERROR", "serial", "serial.params_invalid",
+                               "串口参数错误：波特率不是整数", {"baud": self.var_baud.get()})
+            return False
+        parity_name = self.var_parity.get()
+        parity = {"None": "N", "Even": "E", "Odd": "O", "Mark": "M", "Space": "S"}.get(parity_name)
+        try:
+            dbits = int(self.var_dbits.get())
+            stop = float(self.var_stop.get())
+        except ValueError:
+            messagebox.showerror("参数错误", "数据位/停止位不对")
+            self.app.log_event("ERROR", "serial", "serial.params_invalid",
+                               "串口参数错误：数据位/停止位不对",
+                               {"dbits": self.var_dbits.get(), "stop": self.var_stop.get()})
+            return False
+        if parity is None:
+            messagebox.showerror("参数错误", "校验位选项不对")
+            return False
+        if not port:
+            messagebox.showwarning("没选串口", "先在下拉框里选一个 COM 口（没有就点「刷新」）。")
+            self.app.log_event("WARNING", "serial", "serial.port_empty", "没有选择串口端口")
+            return False
+        return self._launch_serial(port, baud, dbits, parity, stop,
+                                   self.var_flow.get(), source="console")
+
+    def open_serial_utc(self, port: str, dtr: bool = True, rts: bool = True) -> bool:
+        """由 UTC 配置页调用：用 9600 8N1 + DTR/RTS 打开共享串口（不写数据库）。"""
+        port = (port or "").strip()
+        if not port:
+            messagebox.showwarning("没选串口", "先在下拉框里选一个 COM 口（没有就点「刷新」）。")
+            return False
+        if self.worker is not None:
+            self.stop_worker()
+        return self._launch_serial(port, uc.UTC_CONFIG_BAUD, uc.UTC_CONFIG_BYTESIZE,
+                                   uc.UTC_CONFIG_PARITY, float(uc.UTC_CONFIG_STOPBITS),
+                                   "None", dtr=dtr, rts=rts, source="utc",
+                                   prefix="UTC", db_enabled=False)
 
     def replay(self) -> None:
         path = filedialog.askopenfilename(title="选择要回放的 CSV",
@@ -6414,6 +6488,723 @@ class DebugConsole(tk.Toplevel):
         self._stop_loop()
         self.tab._console = None
         self.destroy()
+
+
+class UTCConfigTab(ttk.Frame):
+    """⑦ UTC 配置（v1.41）：把 UTC SET.exe 的「UTC配置工具」原生集成进来。
+
+    · 与「① 实时监测」共用同一个串口（MonitorTab.worker），不会两个页签
+      各开一个端口；可在控制台打开，也可在本页以 9600 8N1 + DTR/RTS 打开。
+    · 读/写配置帧按 UTC SET.exe V4.0 反汇编协议生成；读回答按 26 字节
+      配置应答解析并回填表单。
+    · 所有串口收发字节同时送到本页右栏与①页收发窗口；透明数据收发
+      （向 UTC/接收端设备发原始指令、收采集数据）在①页进行，本页也提供
+      「原始HEX」快速发送入口。
+    """
+
+    def __init__(self, parent, app):
+        super().__init__(parent, padding=(10, 8))
+        self.app = app
+        self.mon: MonitorTab = app.tab_mon
+        self._cfg_path = APP_DIR / "配置" / "UTC配置.json"
+        self._cfg = uc.load_config_file(self._cfg_path)
+        self._q: queue.Queue = queue.Queue()
+        self._parser = uc.UtcResponseParser()
+        self._pending = ""              # "" / "read" / "write"
+        self._pending_until = 0.0
+        self._poll_job = None
+        self._read_job = None
+        self._closed = False
+        self._sync_guard = False
+
+        self.var_model = tk.StringVar(value=self._cfg.model)
+        self.var_freq = tk.StringVar(value=f"{self._cfg.freq_mhz:g}")
+        self.var_air = tk.StringVar()
+        self.var_power = tk.StringVar()
+        self.var_baud_mod = tk.StringVar()
+        self.var_parity = tk.StringVar()
+        self.var_wake = tk.StringVar()
+        self.var_delay = tk.StringVar(value=str(self._cfg.delay_ms))
+        self.var_fec = tk.BooleanVar(value=self._cfg.fec)
+        self.var_local = tk.StringVar(value=str(self._cfg.local_addr))
+        self.var_local_hex = tk.StringVar(value=f"{self._cfg.local_addr:02X}")
+        self.var_target = tk.StringVar(value=str(self._cfg.target_addr))
+        self.var_target_hex = tk.StringVar(value=f"{self._cfg.target_addr:02X}")
+        self.var_pktlen = tk.StringVar(value=str(self._cfg.packet_len))
+        self.var_complete = tk.BooleanVar(value=self._cfg.complete)
+        self.var_field = tk.BooleanVar(value=self._cfg.field_strength)
+        self.var_carrier = tk.BooleanVar(value=self._cfg.carrier_sense)
+        self.var_version = tk.StringVar(value="—")
+        self.var_status = tk.StringVar(value="就绪：在①页打开端口，或点本页「打开UTC端口」；读取/写入配置需 UTC 配置端口（9600 8N1 + DTR/RTS）")
+        self.var_port_state = tk.StringVar(value="端口未打开")
+        self.var_raw = tk.StringVar()
+
+        self._build()
+        self._set_cfg(self._cfg)
+        self._refresh_port_values()
+        self._sync_port_state()
+        self.var_local.trace_add("write", lambda *_: self._addr_sync("local"))
+        self.var_local_hex.trace_add("write", lambda *_: self._addr_sync("local_hex"))
+        self.var_target.trace_add("write", lambda *_: self._addr_sync("target"))
+        self.var_target_hex.trace_add("write", lambda *_: self._addr_sync("target_hex"))
+        self._poll_job = self.after(100, self._tick)
+
+    # ------------------------------------------------------------ 界面
+    def _build(self) -> None:
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        head = tk.Frame(self, bg=BG)
+        head.grid(row=0, column=0, sticky="ew")
+        tk.Label(head, text="UTC 无线模块配置", bg=BG, fg=INK,
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        tk.Label(head, text="等价于 UTC SET.exe V4.0 的「UTC配置工具」，与①实时监测共享同一个串口",
+                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(8, 0))
+
+        bar = tk.Frame(self, bg=CARD, highlightbackground=GRID, highlightthickness=1)
+        bar.grid(row=1, column=0, sticky="ew", pady=(6, 6))
+        bi = tk.Frame(bar, bg=CARD)
+        bi.pack(fill="x", padx=10, pady=8)
+        tk.Label(bi, text="串口", bg=CARD, fg=SUB, font=UI).pack(side="left")
+        self.cb_port = ttk.Combobox(bi, textvariable=self.mon.var_port, width=9, values=())
+        self.cb_port.pack(side="left", padx=(4, 4))
+        ttk.Button(bi, text="刷新", width=5, command=self._refresh_ports).pack(side="left")
+        self.btn_open = ttk.Button(bi, text="打开UTC端口", command=self.open_port)
+        self.btn_open.pack(side="left", padx=(8, 4))
+        self.btn_close = ttk.Button(bi, text="关闭端口", command=self.close_port)
+        self.btn_close.pack(side="left", padx=(0, 10))
+        self.dot = tk.Label(bi, text="●", bg=CARD, fg="#9CA3AF",
+                            font=("Microsoft YaHei UI", 11))
+        self.dot.pack(side="left")
+        tk.Label(bi, textvariable=self.var_port_state, bg=CARD, fg=INK,
+                 font=UI).pack(side="left", padx=(2, 0))
+        tk.Label(bi, text="UTC配置：9600 8N1 · DTR/RTS 使能", bg=CARD, fg=SUB,
+                 font=("Microsoft YaHei UI", 8)).pack(side="right")
+
+        body = tk.Frame(self, bg=BG)
+        body.grid(row=2, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=0)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        form = tk.LabelFrame(body, text=" 无线模块参数设置 ", bg=CARD, fg=SUB,
+                             font=("Microsoft YaHei UI", 9, "bold"), bd=1, relief="groove")
+        form.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        f = tk.Frame(form, bg=CARD)
+        f.pack(fill="both", expand=True, padx=10, pady=8)
+
+        def lab(text: str, r: int, c: int, **kw) -> tk.Label:
+            lb = tk.Label(f, text=text, bg=CARD, fg=INK, font=UI)
+            lb.grid(row=r, column=c, sticky="w", padx=(0, 6), pady=4, **kw)
+            return lb
+
+        lab("无线模块型号", 0, 0)
+        self.cb_model = ttk.Combobox(f, textvariable=self.var_model, values=uc.MODELS,
+                                     state="readonly", width=18)
+        self.cb_model.grid(row=0, column=1, sticky="w", pady=4)
+        lab("无线模块版本", 0, 2)
+        tk.Label(f, textvariable=self.var_version, bg=CARD, fg="#1F4E78", font=UI,
+                 width=18, anchor="w").grid(row=0, column=3, sticky="w", pady=4)
+
+        lab("射频工作频率", 1, 0)
+        fr = tk.Frame(f, bg=CARD)
+        fr.grid(row=1, column=1, sticky="w", pady=4)
+        tk.Entry(fr, textvariable=self.var_freq, width=10, font=UI).pack(side="left")
+        tk.Label(fr, text="MHz", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(
+            side="left", padx=(4, 0))
+        lab("射频发射功率", 1, 2)
+        self.cb_power = ttk.Combobox(f, textvariable=self.var_power, values=uc.POWERS,
+                                     state="readonly", width=16)
+        self.cb_power.grid(row=1, column=3, sticky="w", pady=4)
+
+        lab("射频空中速率", 2, 0)
+        self.cb_air = ttk.Combobox(f, textvariable=self.var_air, values=uc.AIR_RATES,
+                                   state="readonly", width=16)
+        self.cb_air.grid(row=2, column=1, sticky="w", pady=4)
+        lab("串口波特率", 2, 2)
+        self.cb_baud_mod = ttk.Combobox(f, textvariable=self.var_baud_mod, values=uc.BAUDS,
+                                        state="readonly", width=16)
+        self.cb_baud_mod.grid(row=2, column=3, sticky="w", pady=4)
+
+        lab("串口奇偶校验", 3, 0)
+        self.cb_parity = ttk.Combobox(f, textvariable=self.var_parity, values=uc.PARITIES,
+                                      state="readonly", width=16)
+        self.cb_parity.grid(row=3, column=1, sticky="w", pady=4)
+        lab("唤醒时间间隔", 3, 2)
+        self.cb_wake = ttk.Combobox(f, textvariable=self.var_wake, values=uc.WAKE_TIMES,
+                                    state="readonly", width=16)
+        self.cb_wake.grid(row=3, column=3, sticky="w", pady=4)
+
+        lab("延时触发时间", 4, 0)
+        dr = tk.Frame(f, bg=CARD)
+        dr.grid(row=4, column=1, sticky="w", pady=4)
+        tk.Entry(dr, textvariable=self.var_delay, width=10, font=UI).pack(side="left")
+        tk.Label(dr, text="ms", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(
+            side="left", padx=(4, 0))
+        lab("纠错编码使能", 4, 2)
+        tk.Checkbutton(f, variable=self.var_fec, bg=CARD, activebackground=CARD,
+                       highlightthickness=0, bd=0).grid(row=4, column=3, sticky="w", pady=4)
+
+        lab("本机地址", 5, 0)
+        ar = tk.Frame(f, bg=CARD)
+        ar.grid(row=5, column=1, sticky="w", pady=4)
+        tk.Label(ar, text="十进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
+        tk.Entry(ar, textvariable=self.var_local, width=6, font=UI).pack(side="left", padx=(4, 8))
+        tk.Label(ar, text="十六进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
+        tk.Entry(ar, textvariable=self.var_local_hex, width=5, font=UI).pack(side="left", padx=(4, 0))
+
+        lab("包长设定", 5, 2)
+        pkt = tk.Frame(f, bg=CARD)
+        pkt.grid(row=5, column=3, sticky="w", pady=4)
+        for L in uc.PACKET_LENGTHS:
+            tk.Radiobutton(pkt, text=str(L), variable=self.var_pktlen, value=str(L),
+                           bg=CARD, activebackground=CARD, fg=INK, font=("Microsoft YaHei UI", 8),
+                           highlightthickness=0, bd=0).pack(side="left", padx=(0, 2))
+
+        lab("目标地址", 6, 0)
+        tr = tk.Frame(f, bg=CARD)
+        tr.grid(row=6, column=1, sticky="w", pady=4)
+        tk.Label(tr, text="十进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
+        tk.Entry(tr, textvariable=self.var_target, width=6, font=UI).pack(side="left", padx=(4, 8))
+        tk.Label(tr, text="十六进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
+        tk.Entry(tr, textvariable=self.var_target_hex, width=5, font=UI).pack(side="left", padx=(4, 0))
+
+        opts = tk.Frame(f, bg=CARD)
+        opts.grid(row=7, column=0, columnspan=4, sticky="w", pady=(8, 2))
+        for text, var in (("包完整模式", self.var_complete),
+                          ("场强检测", self.var_field),
+                          ("载波监听", self.var_carrier)):
+            tk.Checkbutton(opts, text=text, variable=var, bg=CARD, activebackground=CARD,
+                           fg=INK, font=UI, highlightthickness=0, bd=0).pack(side="left", padx=(0, 12))
+
+        btns = tk.Frame(f, bg=CARD)
+        btns.grid(row=8, column=0, columnspan=4, sticky="w", pady=(10, 2))
+        self.btn_read = tk.Button(btns, text="读取配置(R)", command=self.read_config, width=15,
+                                  bg="#1F4E78", fg="white", relief="flat",
+                                  font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2")
+        self.btn_read.pack(side="left", padx=(0, 10))
+        self.btn_write = tk.Button(btns, text="写入配置(W)", command=self.write_config, width=15,
+                                   bg="#166534", fg="white", relief="flat",
+                                   font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2")
+        self.btn_write.pack(side="left")
+
+        tk.Label(f, text="读取/写入使用 UTC SET 协议；「串口波特率」是模块数据口波特率，配置口固定 9600 8N1 + DTR/RTS。",
+                 bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8),
+                 wraplength=520, justify="left").grid(row=9, column=0, columnspan=4, sticky="w", pady=(8, 0))
+
+        right = tk.LabelFrame(body, text=" 共享收发日志（控制台 ↔ UTC配置 ↔ 接收端设备） ", bg=CARD,
+                              fg=SUB, font=("Microsoft YaHei UI", 9, "bold"), bd=1, relief="groove")
+        right.grid(row=0, column=1, sticky="nsew")
+        right.rowconfigure(0, weight=1)
+        right.columnconfigure(0, weight=1)
+        logf = tk.Frame(right, bg=CARD)
+        logf.pack(fill="both", expand=True, padx=8, pady=(8, 4))
+        self.log_text = tk.Text(logf, height=20, bg="#0B1220", fg="#CBD5E1",
+                                insertbackground="white", relief="flat", wrap="word",
+                                font=("Consolas", 9), state="disabled")
+        ysb = tk.Scrollbar(logf, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=ysb.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+        self.log_text.tag_configure("info", foreground="#94A3B8")
+        self.log_text.tag_configure("TX", foreground="#60A5FA")
+        self.log_text.tag_configure("RX", foreground="#4ADE80")
+        self.log_text.tag_configure("ERR", foreground="#F87171")
+
+        rawrow = tk.Frame(right, bg=CARD)
+        rawrow.pack(fill="x", padx=8, pady=(0, 8))
+        tk.Label(rawrow, text="原始HEX", bg=CARD, fg=SUB, font=UI).pack(side="left")
+        tk.Entry(rawrow, textvariable=self.var_raw, font=("Consolas", 9), width=30).pack(
+            side="left", padx=(4, 4))
+        ttk.Button(rawrow, text="发送", width=6, command=self.send_raw_click).pack(side="left")
+        ttk.Button(rawrow, text="清空日志", command=self.clear_log).pack(side="right")
+
+        self.lbl_status = tk.Label(self, textvariable=self.var_status, bg=BG, fg=SUB,
+                                   anchor="w", justify="left", font=("Microsoft YaHei UI", 8))
+        self.lbl_status.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+
+    # ------------------------------------------------------------ 配置读写
+    def _set_cfg(self, cfg: uc.UtcConfig) -> None:
+        self._cfg = cfg
+        self.var_model.set(cfg.model)
+        self.var_freq.set(f"{float(cfg.freq_mhz):g}")
+        self._combo_current(self.cb_air, cfg.air_rate)
+        self._combo_current(self.cb_power, cfg.power)
+        self._combo_current(self.cb_baud_mod, cfg.baud)
+        self._combo_current(self.cb_parity, cfg.parity)
+        self._combo_current(self.cb_wake, cfg.wake)
+        self.var_delay.set(str(cfg.delay_ms))
+        self.var_fec.set(bool(cfg.fec))
+        self._set_addr("local", cfg.local_addr)
+        self._set_addr("target", cfg.target_addr)
+        self.var_pktlen.set(str(cfg.packet_len))
+        self.var_complete.set(bool(cfg.complete))
+        self.var_field.set(bool(cfg.field_strength))
+        self.var_carrier.set(bool(cfg.carrier_sense))
+
+    @staticmethod
+    def _combo_current(cb: ttk.Combobox, index: int) -> None:
+        vals = cb.cget("values")
+        try:
+            n = len(vals)
+        except TypeError:
+            n = len(uc.AIR_RATES)
+        if n:
+            cb.current(max(0, min(int(index), n - 1)))
+
+    def _set_addr(self, which: str, addr: int) -> None:
+        self._sync_guard = True
+        try:
+            if which == "local":
+                self.var_local.set(str(int(addr)))
+                self.var_local_hex.set(f"{int(addr):02X}")
+            else:
+                self.var_target.set(str(int(addr)))
+                self.var_target_hex.set(f"{int(addr):02X}")
+        finally:
+            self._sync_guard = False
+
+    def _addr_sync(self, kind: str) -> None:
+        if self._sync_guard:
+            return
+        self._sync_guard = True
+        try:
+            if kind == "local":
+                try:
+                    v = int(self.var_local.get().strip(), 10)
+                except ValueError:
+                    return
+                if 0 <= v <= 255:
+                    self.var_local_hex.set(f"{v:02X}")
+            elif kind == "local_hex":
+                t = self.var_local_hex.get().strip().upper().replace("0X", "")
+                try:
+                    v = int(t, 16)
+                except ValueError:
+                    return
+                if 0 <= v <= 255:
+                    self.var_local.set(str(v))
+            elif kind == "target":
+                try:
+                    v = int(self.var_target.get().strip(), 10)
+                except ValueError:
+                    return
+                if 0 <= v <= 255:
+                    self.var_target_hex.set(f"{v:02X}")
+            elif kind == "target_hex":
+                t = self.var_target_hex.get().strip().upper().replace("0X", "")
+                try:
+                    v = int(t, 16)
+                except ValueError:
+                    return
+                if 0 <= v <= 255:
+                    self.var_target.set(str(v))
+        finally:
+            self._sync_guard = False
+
+    @staticmethod
+    def _addr_int(var: tk.StringVar, name: str) -> int:
+        try:
+            v = int(var.get().strip(), 10)
+        except ValueError as exc:
+            raise ValueError(f"{name}要是 0~255 的十进制整数") from exc
+        if not 0 <= v <= 255:
+            raise ValueError(f"{name}要是 0~255 的整数")
+        return v
+
+    def _collect_cfg(self) -> uc.UtcConfig:
+        try:
+            freq = float(self.var_freq.get().strip())
+        except ValueError as exc:
+            raise ValueError("射频工作频率要是数字（MHz），例如 433.92") from exc
+        try:
+            delay = int(self.var_delay.get().strip(), 10)
+        except ValueError as exc:
+            raise ValueError("延时触发时间要是 0~255 的整数（ms）") from exc
+        def idx(cb: ttk.Combobox, name: str) -> int:
+            i = cb.current()
+            if i < 0:
+                raise ValueError(f"请选择{name}")
+            return i
+        try:
+            pkt = int(self.var_pktlen.get().strip())
+        except ValueError as exc:
+            raise ValueError("包长设定请选择 2/4/8/16/32/64") from exc
+        cfg = uc.UtcConfig(
+            model=self.var_model.get().strip(),
+            freq_mhz=freq,
+            air_rate=idx(self.cb_air, "射频空中速率"),
+            power=idx(self.cb_power, "射频发射功率"),
+            baud=idx(self.cb_baud_mod, "串口波特率"),
+            parity=idx(self.cb_parity, "串口奇偶校验"),
+            wake=idx(self.cb_wake, "唤醒时间间隔"),
+            delay_ms=delay,
+            fec=bool(self.var_fec.get()),
+            local_addr=self._addr_int(self.var_local, "本机地址"),
+            target_addr=self._addr_int(self.var_target, "目标地址"),
+            packet_len=pkt,
+            complete=bool(self.var_complete.get()),
+            field_strength=bool(self.var_field.get()),
+            carrier_sense=bool(self.var_carrier.get()),
+        )
+        return uc.validate_config(cfg)
+
+    # ------------------------------------------------------------ 串口/应答
+    def _refresh_port_values(self) -> None:
+        try:
+            raw = self.mon.cb_port.cget("values")
+        except Exception:                           # noqa: BLE001
+            raw = ()
+        vals = list(raw) if isinstance(raw, (list, tuple)) else str(raw).split()
+        self.cb_port.configure(values=vals)
+
+    def _refresh_ports(self) -> None:
+        try:
+            self.mon.list_ports()
+        except Exception as exc:                    # noqa: BLE001
+            self._append_info(f"枚举串口失败：{exc}", "ERR")
+        self._refresh_port_values()
+        self._sync_port_state()
+
+    def _sync_port_state(self) -> None:
+        alive = self.mon.worker is not None and self.mon.worker.is_alive()
+        if alive:
+            try:
+                port = self.mon.worker.port
+                baud = self.mon.worker.baud
+            except Exception:                       # noqa: BLE001
+                port, baud = "", ""
+            src = getattr(self.mon, "_serial_source", "")
+            if src == "utc":
+                state = f"UTC 配置端口已打开：{port} @ {baud} 8N1 · DTR/RTS 使能"
+                color = "#16A34A"
+            elif src == "replay":
+                state = f"共享端口正在回放：{port}"
+                color = "#2563EB"
+            else:
+                state = f"共享端口已由控制台打开：{port} @ {baud}（UTC读写时会询问切换）"
+                color = "#2563EB"
+            self.btn_open.configure(state="disabled")
+            self.btn_close.configure(state="normal")
+        else:
+            state = "端口未打开"
+            color = "#9CA3AF"
+            self.btn_open.configure(state="normal")
+            self.btn_close.configure(state="disabled")
+        if self.var_port_state.get() != state:
+            self.var_port_state.set(state)
+        self.dot.configure(fg=color)
+
+    def feed_serial(self, direction: str, data: bytes) -> None:
+        """从 SerialWorker 线程调用：只入队，不碰 Tk 控件。"""
+        if self._closed:
+            return
+        try:
+            self._q.put((direction, bytes(data)))
+        except Exception:                           # noqa: BLE001
+            pass
+
+    def _append_line(self, text: str, tag: str = "info") -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", text + "\n", tag)
+        try:
+            n = int(self.log_text.index("end-1c").split(".")[0])
+            if n > 1700:
+                self.log_text.delete("1.0", f"{n - 1500}.0")
+        except Exception:                           # noqa: BLE001
+            pass
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _append_info(self, msg: str, tag: str = "info") -> None:
+        stamp = dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        self._append_line(f"[{stamp}] · {msg}", tag)
+
+    def _append_serial(self, direction: str, data: bytes) -> None:
+        if not data:
+            return
+        stamp = dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        limit = 2048
+        body = data[:limit].hex(" ").upper()
+        extra = f" …（共 {len(data)} 字节，完整数据见①页收发窗口/存盘文件）" if len(data) > limit else ""
+        self._append_line(f"[{stamp}] {direction} {len(data)}B  {body}{extra}",
+                          "TX" if direction == "TX" else "RX")
+
+    def _set_status(self, text: str, kind: str = "") -> None:
+        self.var_status.set(text)
+        color = {"ok": "#166534", "err": "#B91C1C"}.get(kind, SUB)
+        try:
+            self.lbl_status.configure(fg=color)
+        except Exception:                           # noqa: BLE001
+            pass
+
+    def clear_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _cancel_pending_ui(self) -> None:
+        if self._read_job:
+            try:
+                self.after_cancel(self._read_job)
+            except Exception:                       # noqa: BLE001
+                pass
+            self._read_job = None
+        self._pending = ""
+        self._pending_until = 0.0
+
+    def _tick(self) -> None:
+        if self._closed:
+            return
+        while True:
+            try:
+                direction, data = self._q.get_nowait()
+            except queue.Empty:
+                break
+            self._append_serial(direction, data)
+            if direction == "RX":
+                try:
+                    recs = self._parser.feed(data, write_pending=(self._pending == "write"))
+                except Exception as exc:            # noqa: BLE001
+                    self._append_info(f"应答解析异常：{exc}", "ERR")
+                    recs = []
+                for rec in recs:
+                    self._on_response(rec)
+        self._sync_port_state()
+        if self._pending and time.time() >= self._pending_until:
+            act, self._pending = self._pending, ""
+            self._pending_until = 0.0
+            msg = ("读取超时：2.5 秒内未收到 UTC 读配置应答（检查配置模式 SET_A/SET_B=高、"
+                   "9600 8N1、DTR/RTS、模块是否连接）") if act == "read" else \
+                  "写入超时：2.5 秒内未收到 UTC 应答（检查配置模式、串口接线）"
+            self._set_status(msg, "err")
+            self._append_info(msg, "ERR")
+            try:
+                self.app.log_event("WARNING", "utc", f"utc.{act}_timeout", msg,
+                                   {"port": self.mon.var_port.get()})
+            except Exception:                       # noqa: BLE001
+                pass
+        self._poll_job = self.after(100, self._tick)
+
+    def _append_log_response(self, rec: dict) -> None:
+        """已由 _on_response 处理，保留占位以便未来扩展。"""
+        return
+
+    def _on_response(self, rec: dict) -> None:
+        kind = rec.get("kind")
+        if kind == "config":
+            prev_pending = self._pending
+            self._pending = ""
+            self._pending_until = 0.0
+            base = uc.UtcConfig(**uc.config_to_dict(self._cfg))
+            try:
+                cfg = uc.compose_cfg_from_response(rec, base)
+                cfg.model = self.var_model.get().strip() or base.model
+                cfg = uc.validate_config(cfg)
+            except ValueError as exc:
+                self._set_status(f"应答解析失败：{exc}", "err")
+                self._append_info(f"应答解析失败：{exc}", "ERR")
+                try:
+                    self.app.log_event("ERROR", "utc", "utc.parse_failed", str(exc),
+                                       rec.get("raw", b"").hex(" ").upper())
+                except Exception:                   # noqa: BLE001
+                    pass
+                return
+            self._set_cfg(cfg)
+            self.var_version.set(str(rec.get("version", "—")))
+            try:
+                uc.save_config_file(self._cfg_path, cfg)
+            except Exception:                       # noqa: BLE001
+                pass
+            msg = (f"读取配置成功：版本 {rec.get('version', '—')} · {cfg.freq_mhz:g} MHz · "
+                   f"{uc.AIR_RATES[cfg.air_rate]} · {uc.POWERS[cfg.power]} · 模块串口 "
+                   f"{uc.BAUDS[cfg.baud]} · 本机 {cfg.local_addr:02X}/目标 {cfg.target_addr:02X}")
+            self._set_status(msg, "ok")
+            self._append_info(msg)
+            if prev_pending == "write":
+                self._append_info("写入期间收到完整配置帧，按写入成功处理")
+            try:
+                self.app.log_event("INFO", "utc",
+                                   "utc.write_ok" if prev_pending == "write" else "utc.read_ok",
+                                   "UTC 配置写入成功" if prev_pending == "write" else "UTC 配置读取成功",
+                                   json.dumps(uc.config_to_dict(cfg), ensure_ascii=False),
+                                   port=self.mon.var_port.get(), version=rec.get("version"))
+            except Exception:                       # noqa: BLE001
+                pass
+            return
+        if kind == "write_ack":
+            prev_pending = self._pending
+            self._pending = ""
+            self._pending_until = 0.0
+            if prev_pending == "read":
+                msg = "收到 UTC 的 $ 应答，但数据不足 26 字节，未解析到配置"
+                self._set_status(msg, "err")
+                self._append_info(msg, "ERR")
+                try:
+                    self.app.log_event("WARNING", "utc", "utc.read_incomplete", msg,
+                                       rec.get("raw", b"").hex(" ").upper())
+                except Exception:                   # noqa: BLE001
+                    pass
+                return
+            try:
+                uc.save_config_file(self._cfg_path, self._cfg)
+            except Exception:                       # noqa: BLE001
+                pass
+            msg = "写入配置成功：UTC 模块已应答（$）"
+            self._set_status(msg, "ok")
+            self._append_info(msg)
+            try:
+                self.app.log_event("INFO", "utc", "utc.write_ok", "UTC 配置写入成功",
+                                   rec.get("raw", b"").hex(" ").upper(),
+                                   port=self.mon.var_port.get())
+            except Exception:                       # noqa: BLE001
+                pass
+
+    def _ensure_config_port(self) -> bool:
+        mon = self.mon
+        if mon.worker is not None and mon.worker.is_alive():
+            if getattr(mon, "_serial_source", "") == "utc":
+                return True
+            if not messagebox.askyesno(
+                    "切换为 UTC 配置端口",
+                    "当前串口正在被控制台使用。\n\nUTC 配置读写需要：9600 8N1，DTR/RTS 使能。\n"
+                    "是否停止当前串口并切换为 UTC 配置端口？", parent=self):
+                self._set_status("已取消切换串口")
+                return False
+            return self.open_port(interactive=True)
+        return self.open_port(interactive=True)
+
+    def open_port(self, interactive: bool = True) -> bool:
+        port = self.mon.var_port.get().strip()
+        if not port:
+            if interactive:
+                messagebox.showwarning("没选串口", "先在下拉框里选一个 COM 口（没有就点「刷新」）。", parent=self)
+            return False
+        ok = self.mon.open_serial_utc(port, dtr=uc.UTC_CONFIG_DTR, rts=uc.UTC_CONFIG_RTS)
+        if ok:
+            self._cancel_pending_ui()
+            self._parser.reset()
+            msg = f"已打开 UTC 配置端口：{port} @ 9600 8N1，DTR/RTS 使能"
+            self._set_status(msg)
+            self._append_info(msg)
+            try:
+                self.app.log_event("INFO", "utc", "utc.port_open", msg, port=port)
+            except Exception:                       # noqa: BLE001
+                pass
+        self._sync_port_state()
+        return ok
+
+    def close_port(self) -> None:
+        self._cancel_pending_ui()
+        if self.mon.worker is not None:
+            self.mon.stop_worker()
+        self._set_status("端口已关闭")
+        self._append_info("已关闭端口")
+        self._sync_port_state()
+
+    def on_serial_closed(self) -> None:
+        if self._closed:
+            return
+        self._cancel_pending_ui()
+        self._parser.reset()
+        self._sync_port_state()
+
+    def on_shown(self) -> None:
+        self._refresh_port_values()
+        self._sync_port_state()
+
+    def read_config(self) -> None:
+        if not self._ensure_config_port():
+            return
+        self._cancel_pending_ui()
+        self._parser.reset()
+        self._pending = "read"
+        self._pending_until = time.time() + 2.5
+        self._set_status("正在读取 UTC 模块配置…")
+        try:
+            self.app.log_event("INFO", "utc", "utc.read_start", "开始读取 UTC 配置",
+                               {"port": self.mon.var_port.get()})
+        except Exception:                           # noqa: BLE001
+            pass
+        if not self.mon.send_raw(uc.READ_FRAME1, source="UTC读配置-第1帧"):
+            self._pending = ""
+            self._set_status("发送失败：串口未打开", "err")
+            return
+        self._read_job = self.after(uc.READ_GAP_MS, self._read_frame2)
+
+    def _read_frame2(self) -> None:
+        self._read_job = None
+        if self._closed or self._pending != "read":
+            return
+        if not (self.mon.worker is not None and self.mon.worker.is_alive()):
+            self._pending = ""
+            self._set_status("读取失败：串口已关闭", "err")
+            return
+        if not self.mon.send_raw(uc.READ_FRAME2, source="UTC读配置-第2帧"):
+            self._pending = ""
+            self._set_status("发送失败：串口未打开", "err")
+            return
+
+    def write_config(self) -> None:
+        try:
+            cfg = self._collect_cfg()
+            frame = uc.build_write_frame(cfg)
+        except ValueError as exc:
+            messagebox.showwarning("参数有误", str(exc), parent=self)
+            self._set_status(f"参数有误：{exc}", "err")
+            return
+        if not self._ensure_config_port():
+            return
+        self._cancel_pending_ui()
+        self._parser.reset()
+        self._pending = "write"
+        self._pending_until = time.time() + 2.5
+        self._cfg = cfg
+        self._set_status("正在写入 UTC 模块配置…")
+        try:
+            self.app.log_event("INFO", "utc", "utc.write_start", "开始写入 UTC 配置",
+                               frame.hex(" ").upper(), port=self.mon.var_port.get())
+        except Exception:                           # noqa: BLE001
+            pass
+        if not self.mon.send_raw(frame, source="UTC写配置"):
+            self._pending = ""
+            self._set_status("发送失败：串口未打开", "err")
+            return
+        self._append_info(f"已发送写配置帧（{len(frame)} 字节），等待 UTC 模块应答…")
+
+    def send_raw_click(self) -> None:
+        text = self.var_raw.get().strip()
+        if not text:
+            return
+        try:
+            data = dk.parse_hex(text)
+        except Exception as exc:                    # noqa: BLE001
+            messagebox.showwarning("HEX 无效", str(exc), parent=self)
+            return
+        if not data:
+            return
+        if not (self.mon.worker is not None and self.mon.worker.is_alive()):
+            messagebox.showinfo(
+                "串口未打开",
+                "先在①实时监测页打开端口，或点本页「打开UTC端口」。\n"
+                "提示：①页打开的是采集参数（如 38400），UTC 配置读写会自动使用 9600 8N1 + DTR/RTS。",
+                parent=self)
+            return
+        if self.mon.send_raw(data, source="UTC原始指令"):
+            self.var_raw.set("")
+            self._set_status(f"已发送 {len(data)} 字节（原始 HEX）")
+
+    def destroy(self) -> None:
+        self._closed = True
+        for job in (self._poll_job, self._read_job):
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:                   # noqa: BLE001
+                    pass
+        self._poll_job = None
+        self._read_job = None
+        super().destroy()
 
 
 def _selftest() -> int:

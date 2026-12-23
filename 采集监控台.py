@@ -634,12 +634,16 @@ class SerialWorker(threading.Thread):
 
     def __init__(self, rec: Recorder, port: str, baud: int, *,
                  bytesize: int = 8, parity: str = "N", stopbits: float = 1,
-                 rtscts: bool = False, xonxoff: bool = False, log=None,
+                 rtscts: bool = False, xonxoff: bool = False,
+                 dtr: bool | None = None, rts: bool | None = None, log=None,
                  event_cb=None, reply_cb=None):
         super().__init__(daemon=True)
         self.rec, self.port, self.baud = rec, port, baud
         self.bytesize, self.parity, self.stopbits = bytesize, parity, stopbits
         self.rtscts, self.xonxoff = rtscts, xonxoff
+        # UTC 配置模式（v1.41）：pyserial 构造函数不接受 dtr/rts 关键字，
+        # 必须在端口打开后单独设置；None = 保持系统默认、不动控制线。
+        self.dtr, self.rts = dtr, rts
         self.stop_flag = threading.Event()
         self.opened = threading.Event()      # 端口打开成功（或失败）都会 set，界面据此回调
         self.error = ""                       # 打开失败的原因，成功时为空
@@ -698,10 +702,21 @@ class SerialWorker(threading.Thread):
                          "stopbits": self.stopbits}, port=self.port)
             self.opened.set()
             return
+        if self.dtr is not None or self.rts is not None:
+            try:
+                if self.dtr is not None:
+                    ser.dtr = bool(self.dtr)
+                if self.rts is not None:
+                    ser.rts = bool(self.rts)
+            except Exception as e:            # 某些虚拟串口/驱动不支持控制线
+                self._event("WARNING", "serial", "serial.control_failed",
+                            f"设置 DTR/RTS 失败：{type(e).__name__}: {e}",
+                            {"dtr": self.dtr, "rts": self.rts}, port=self.port)
         self.rec.status = f"已连接 {self.port}"
         self._event("INFO", "serial", "serial.opened", f"串口已打开 {self.port} @ {self.baud}",
                     {"bytesize": self.bytesize, "parity": self.parity,
-                     "stopbits": self.stopbits}, port=self.port)
+                     "stopbits": self.stopbits, "dtr": self.dtr, "rts": self.rts},
+                    port=self.port)
         self.opened.set()
         buf = bytearray()
         stats = {"frames": 0, "resync": 0}
