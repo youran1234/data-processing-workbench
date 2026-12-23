@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.41 · 2026-12-23"
+APP_VERSION = "v1.42 · 2026-12-23"
 
 import pandas as pd  # noqa: E402
 
@@ -50,6 +50,7 @@ import 升级 as upg  # noqa: E402
 import 功能测试 as ft  # noqa: E402
 import 项目管理 as pm  # noqa: E402
 import utc_config as uc  # noqa: E402
+import utc_bridge as ub  # noqa: E402
 
 EVENT_LOG = eventlog.init(APP_DIR / "事件日志", app_name=APP_NAME, version=APP_VERSION)
 
@@ -470,6 +471,7 @@ class MonitorTab(ttk.Frame):
         self.rec = None
         self.worker = None
         self._serial_source = ""      # console / utc / replay（v1.41 共享串口）
+        self._serial_transport = ""   # serial / utc_bridge / replay（v1.42）
         self._hover = None
         self._tx_queue: list[bytes] = []
         self._tx_total = 0
@@ -849,7 +851,7 @@ class MonitorTab(ttk.Frame):
         ttk.Button(row, text="清空", width=5, command=self.clear_log).pack(side="left")
         ttk.Button(row, text="保存日志…", command=self.save_log).pack(side="left", padx=(6, 0))
         ttk.Button(row, text="诊断", width=6, command=self.diagnose).pack(side="left", padx=(6, 0))
-        tk.Button(row, text="调试台…", command=self.open_console, relief="flat",
+        tk.Button(row, text="串口调试台…", command=self.open_console, relief="flat",
                   bg="#EEF2FF", fg="#1E3A8A", font=("Microsoft YaHei UI", 9, "bold"),
                   padx=8).pack(side="left", padx=(6, 0))
         tk.Checkbutton(row, text="自动落盘", variable=self.var_autolog, bg=CARD, fg=SUB,
@@ -1579,6 +1581,7 @@ class MonitorTab(ttk.Frame):
         self.dot.configure(fg="#9CA3AF")
         self.update_meta()
         self._serial_source = ""
+        self._serial_transport = ""
         utc_tab = getattr(self.app, "tab_utc", None)
         if utc_tab is not None:
             try:
@@ -1595,7 +1598,8 @@ class MonitorTab(ttk.Frame):
         messagebox.showerror(
             "打不开串口",
             f"{err}\n\n常见原因：\n"
-            "· 串口被别的程序占着（UTC 工具 / 另一个窗口）——先关掉它们\n"
+            "· 串口被别的程序占着（UTC 软件 / 另一个窗口）——关掉占用程序后重试；\n"
+            "  或让 UTC 软件先打开该串口，本软件会自动改为桥接 UTC 软件收发\n"
             "· 设备没插好或驱动没装（设备管理器里看 COM 号）\n"
             "· 选的 COM 号和实际不一致，点「刷新」重选")
 
@@ -1642,9 +1646,18 @@ class MonitorTab(ttk.Frame):
                        rts: bool | None = None, source: str = "console",
                        prefix: str = "采集",
                        db_enabled: bool | None = None) -> bool:
-        """打开共享串口（v1.41：控制台与 UTC 配置页共用同一个 SerialWorker）。"""
+        """打开共享串口（v1.42：若 UTC 软件已打开串口，则桥接 UTC 软件收发）。"""
+        bridge_info = None
+        try:
+            bridge_info = ub.find_open_bridge()
+        except Exception:                       # noqa: BLE001
+            bridge_info = None
+        if bridge_info is not None:
+            return self._launch_bridge(bridge_info, source=source, prefix=prefix,
+                                       db_enabled=db_enabled)
         rec = self._new_recorder(prefix=prefix, db_enabled=db_enabled)
         self._serial_source = source
+        self._serial_transport = "serial"
         self.app.log_event("INFO", "serial", "serial.connect_requested",
                            f"开始连接串口 {port} @ {baud} {dbits}{parity}{stop:g}",
                            {"port": port, "baud": baud, "bytesize": dbits,
@@ -1685,6 +1698,44 @@ class MonitorTab(ttk.Frame):
                          f" 流控 {flow}，存盘 {os.path.basename(rec.csv_path)}")
         self.app.say(f"{'UTC 配置端口已打开' if source == 'utc' else '开始采集'} {port} @ {baud}，"
                      f"存盘 {rec.csv_path}")
+        return True
+
+    def _launch_bridge(self, info, *, source: str = "console", prefix: str = "采集",
+                       db_enabled: bool | None = None) -> bool:
+        """经已打开串口的 UTC 软件（UTC SET.exe）桥接收发（v1.42）。"""
+        rec = self._new_recorder(prefix=prefix, db_enabled=db_enabled)
+        self._serial_source = source
+        self._serial_transport = "utc_bridge"
+        actual_port = info.port or "UTC SET"
+        self.app.log_event("INFO", "serial", "serial.connect_requested",
+                           f"检测到 UTC 软件已打开 {actual_port}，改为桥接 UTC 软件收发",
+                           {"bridge": True, "utc_hwnd": info.hwnd, "port": actual_port,
+                            "source": source})
+        self.worker = monitor.UtcBridgeWorker(rec, log=self._on_serial_io,
+                                              event_cb=self._serial_event,
+                                              reply_cb=self._serial_reply)
+        self.btn.configure(text="停止", bg="#C00000")
+        self._open_auto_log()
+        self.var_state.set("连接 UTC 软件中…")
+        self.dot.configure(fg="#F59E0B")
+        self.worker.start()
+        if not self.worker.opened.wait(3.0):
+            self.stop_worker()
+            self.app.log_event("ERROR", "serial", "serial.open_timeout",
+                               "桥接 UTC 软件超时（3 秒）", {"bridge": True})
+            self._port_error("桥接 UTC 软件超时（3 秒）")
+            return False
+        if self.worker.error:
+            err = self.worker.error
+            self.stop_worker()
+            self._port_error(err)
+            return False
+        self.var_state.set(self.rec.status if self.rec else "已连接 UTC 软件")
+        self.dot.configure(fg="#7C3AED")
+        self.log("info", f"已桥接 UTC 软件 {actual_port}（不直接打开 COM 口；"
+                         f"收发经 UTC 软件的串口调试窗口转发，存盘 "
+                         f"{os.path.basename(rec.csv_path)}）")
+        self.app.say(f"已连接 UTC 软件桥接 {actual_port}，收发经 UTC 软件转发")
         return True
 
     def start_serial(self) -> bool:
@@ -1742,6 +1793,8 @@ class MonitorTab(ttk.Frame):
             self.stop_worker()          # 先把手上的串口/回放停干净，别两个 worker 抢一个 Recorder
         rec = self._new_recorder()
         rec.replay = True               # 回放没有帧统计，用记录数顶上
+        self._serial_source = "replay"
+        self._serial_transport = "replay"
         self.worker = monitor.DemoWorker(rec, str(path))
         self.worker.start()
         self.btn.configure(text="停止", bg="#C00000")
@@ -5793,12 +5846,12 @@ class AITab(ttk.Frame):
 
 
 class DebugConsole(tk.Toplevel):
-    """调试台：快捷指令 / 自动应答 / 文本标记 / 变量（逻辑都在 MonitorTab 里）。"""
+    """串口调试台：快捷指令 / 自动应答 / 文本标记 / 变量（逻辑都在 MonitorTab 里）。"""
 
     def __init__(self, tab: "MonitorTab"):
         super().__init__(tab)
         self.tab = tab
-        self.title(f"调试台 —— {APP_NAME}")
+        self.title(f"串口调试台 —— {APP_NAME}")
         self.configure(bg=BG)
         self.geometry("940x640")
         nb = ttk.Notebook(self)
@@ -6875,7 +6928,12 @@ class UTCConfigTab(ttk.Frame):
             except Exception:                       # noqa: BLE001
                 port, baud = "", ""
             src = getattr(self.mon, "_serial_source", "")
-            if src == "utc":
+            transport = getattr(self.mon, "_serial_transport", "")
+            if transport == "utc_bridge":
+                baud_txt = str(baud) if baud else "?"
+                state = f"已连接 UTC 软件：{port} @ {baud_txt}（经 UTC 窗口桥接收发，不抢 COM 口）"
+                color = "#7C3AED"
+            elif src == "utc":
                 state = f"UTC 配置端口已打开：{port} @ {baud} 8N1 · DTR/RTS 使能"
                 color = "#16A34A"
             elif src == "replay":
@@ -6887,8 +6945,23 @@ class UTCConfigTab(ttk.Frame):
             self.btn_open.configure(state="disabled")
             self.btn_close.configure(state="normal")
         else:
-            state = "端口未打开"
-            color = "#9CA3AF"
+            # v1.42：端口未由工作台打开时，如果外部 UTC SET.exe 正开着串口，
+            # 提示可直接点「开始采集」/「打开UTC端口」自动桥接，不抢它的 COM 口。
+            now = time.time()
+            if now - getattr(self, "_bridge_probe_ts", 0.0) >= 1.0:
+                try:
+                    self._bridge_probe_info = ub.find_open_bridge()
+                except Exception:                   # noqa: BLE001
+                    self._bridge_probe_info = None
+                self._bridge_probe_ts = now
+            info = getattr(self, "_bridge_probe_info", None)
+            if info is not None:
+                state = (f"UTC 软件已打开 {info.port} @ {info.baud or '?'}"
+                         "（点「开始采集」或「打开UTC端口」自动桥接）")
+                color = "#D97706"
+            else:
+                state = "端口未打开"
+                color = "#9CA3AF"
             self.btn_open.configure(state="normal")
             self.btn_close.configure(state="disabled")
         if self.var_port_state.get() != state:
@@ -6962,9 +7035,12 @@ class UTCConfigTab(ttk.Frame):
             except queue.Empty:
                 break
             self._append_serial(direction, data)
-            if direction == "RX":
+            if direction == "RX" and self._pending:
                 try:
-                    recs = self._parser.feed(data, write_pending=(self._pending == "write"))
+                    recs = self._parser.feed(
+                        data,
+                        write_pending=(self._pending == "write"),
+                        read_pending=(self._pending == "read"))
                 except Exception as exc:            # noqa: BLE001
                     self._append_info(f"应答解析异常：{exc}", "ERR")
                     recs = []
@@ -6974,6 +7050,7 @@ class UTCConfigTab(ttk.Frame):
         if self._pending and time.time() >= self._pending_until:
             act, self._pending = self._pending, ""
             self._pending_until = 0.0
+            self._parser.reset()
             msg = ("读取超时：2.5 秒内未收到 UTC 读配置应答（检查配置模式 SET_A/SET_B=高、"
                    "9600 8N1、DTR/RTS、模块是否连接）") if act == "read" else \
                   "写入超时：2.5 秒内未收到 UTC 应答（检查配置模式、串口接线）"
@@ -6993,6 +7070,8 @@ class UTCConfigTab(ttk.Frame):
     def _on_response(self, rec: dict) -> None:
         kind = rec.get("kind")
         if kind == "config":
+            if self._pending not in ("read", "write"):
+                return
             prev_pending = self._pending
             self._pending = ""
             self._pending_until = 0.0
@@ -7033,6 +7112,8 @@ class UTCConfigTab(ttk.Frame):
                 pass
             return
         if kind == "write_ack":
+            if self._pending != "write":
+                return
             prev_pending = self._pending
             self._pending = ""
             self._pending_until = 0.0
@@ -7065,10 +7146,17 @@ class UTCConfigTab(ttk.Frame):
         if mon.worker is not None and mon.worker.is_alive():
             if getattr(mon, "_serial_source", "") == "utc":
                 return True
+            transport = getattr(mon, "_serial_transport", "")
+            if transport == "utc_bridge":
+                tip = ("当前串口由 UTC 软件以「串口调试工具」打开（已自动桥接）。\n\n"
+                       "读写 UTC 配置需要模块处于配置模式且使用 9600 8N1（DTR/RTS 由 UTC 软件控制）；"
+                       "如 UTC 软件里是 38400/其他波特率，请先切到 9600 并重新打开，再试。\n"
+                       "是否让工作台直接接管 COM 口（9600 8N1 + DTR/RTS）？")
+            else:
+                tip = "当前串口正在被控制台使用。\n\nUTC 配置读写需要：9600 8N1，DTR/RTS 使能。\n"
             if not messagebox.askyesno(
                     "切换为 UTC 配置端口",
-                    "当前串口正在被控制台使用。\n\nUTC 配置读写需要：9600 8N1，DTR/RTS 使能。\n"
-                    "是否停止当前串口并切换为 UTC 配置端口？", parent=self):
+                    tip + "是否停止当前串口并切换为 UTC 配置端口？", parent=self):
                 self._set_status("已取消切换串口")
                 return False
             return self.open_port(interactive=True)
@@ -7084,7 +7172,12 @@ class UTCConfigTab(ttk.Frame):
         if ok:
             self._cancel_pending_ui()
             self._parser.reset()
-            msg = f"已打开 UTC 配置端口：{port} @ 9600 8N1，DTR/RTS 使能"
+            if getattr(self.mon, "_serial_transport", "") == "utc_bridge":
+                baud = getattr(self.mon.worker, "baud", "?")
+                msg = (f"已连接 UTC 软件：{port} @ {baud}（由 UTC 软件打开串口，工作台桥接收发；"
+                       "配置读写请确保 UTC 软件串口为 9600）")
+            else:
+                msg = f"已打开 UTC 配置端口：{port} @ 9600 8N1，DTR/RTS 使能"
             self._set_status(msg)
             self._append_info(msg)
             try:

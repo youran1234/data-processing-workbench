@@ -222,7 +222,8 @@ class UtcResponseParser:
     def reset(self) -> None:
         self.buf.clear()
 
-    def feed(self, data: bytes, *, write_pending: bool = False) -> list[dict[str, Any]]:
+    def feed(self, data: bytes, *, write_pending: bool = False,
+             read_pending: bool = False) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if data:
             self.buf.extend(data)
@@ -252,6 +253,11 @@ class UtcResponseParser:
                     continue
                 out.append(rec)
                 del self.buf[:READ_RESPONSE_LEN]
+                continue
+            if read_pending:
+                # 正在等读配置应答：若第 8 字节不是 $，这个 $ 只是普通传感器
+                # 数据里的字节；丢掉它继续找真正的 26 字节配置帧。
+                del self.buf[:1]
                 continue
             # 写配置成功应答：以 $ 开头，第 8 字节不是 $；
             # 至少收到 8 字节再判定，避免把拆开的读应答误判成写应答。

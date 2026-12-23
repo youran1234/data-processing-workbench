@@ -21,6 +21,7 @@ os.chdir(REPO)
 import serial
 import eventlog
 import utc_config as uc
+import utc_bridge as ub
 import 振弦工作台 as work
 
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="vw141gui_")).resolve()
@@ -125,7 +126,8 @@ try:
 
     app.tab_mon.var_db.set(False)
     app.tab_mon.var_port.set("COM_FAKE")
-    with mock.patch.object(serial, "Serial", FakeSerial):
+    with mock.patch.object(serial, "Serial", FakeSerial), \
+            mock.patch.object(ub, "find_open_bridge", return_value=None):
         # UTC 页打开共享端口（9600 8N1 + DTR/RTS）
         assert tab.open_port() is True
         assert app.tab_mon._serial_source == "utc", app.tab_mon._serial_source

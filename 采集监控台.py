@@ -678,6 +678,80 @@ class SerialWorker(threading.Thread):
             except Exception:
                 pass
 
+    def _consume_rx(self, buf: bytearray, stats: dict, chunk: bytes) -> None:
+        """处理一段收到的字节：计数、记原样收包、切帧、解码并写 Recorder。"""
+        self.rec.bytes_in += len(chunk)
+        self.rx_total += len(chunk)
+        self._emit("RX", chunk)
+        buf.extend(chunk)
+        # 缓冲太大说明一直在等帧尾：保住最后 4 KB，别的丢掉，避免吃内存
+        if len(buf) > 65536:
+            stats["resync"] += len(buf) - 4096
+            del buf[:-4096]
+        self.rec.max_buf = max(self.rec.max_buf, len(buf))
+        for pkt in split_frames(buf, stats):
+            recv_now = dt.datetime.now()
+            try:
+                reply, recs = decode_all(pkt, stats, recv_time=recv_now,
+                                         decoder=self._storage36)
+            except Exception as exc:   # noqa: BLE001
+                self.rec.bad += 1
+                self.rec.dump_bad_frame(pkt)
+                if self._decode_err_logged < 10:
+                    self._decode_err_logged += 1
+                    self._event("ERROR", "decode", "frame.decode_failed",
+                                f"解码失败（第 {self._decode_err_logged} 次）："
+                                f"{type(exc).__name__}: {exc}",
+                                {"len": len(pkt),
+                                 "hex": pkt.hex(" ").upper()},
+                                port=self.port)
+                continue
+            if reply is not None:
+                try:
+                    self.rec.add_reply(reply, recv_now)
+                except Exception:         # noqa: BLE001
+                    pass
+                if self._reply_cb:
+                    try:
+                        self._reply_cb(reply)
+                    except Exception:         # noqa: BLE001
+                        pass
+                cmd = reply.get("cmd")
+                timed_data = bool((reply.get("fields") or {}).get("timed_data"))
+                data_cmd = cmd in (0x0A, 0x06, 0x0E, 0x0F) or timed_data
+                self._event(
+                    "DEBUG" if data_cmd else "INFO", "reply",
+                    f"reply.0x{int(cmd):02X}" if cmd is not None else "reply",
+                    f"设备 {reply.get('dev_full') or reply.get('dev', '?')} 应答 "
+                    f"0x{int(cmd):02X} {reply.get('cmd_name', '')}："
+                    f"{reply.get('summary', '')}",
+                    {"dev": reply.get("dev"), "dev_full": reply.get("dev_full"),
+                     "mod": reply.get("mod"), "type_code": reply.get("type_code"),
+                     "type_name": reply.get("type_name"),
+                     "cmd": cmd, "cmd_name": reply.get("cmd_name"),
+                     "payload_hex": reply.get("payload_hex"),
+                     "tail_hex": reply.get("tail_hex"),
+                     "summary": reply.get("summary"),
+                     "raw_hex": reply.get("raw_hex")},
+                    port=self.port)
+            for r in recs:
+                for warn in (r.get("warnings") or []):
+                    key = (r.get("dev", "?"), warn.split("（")[0])
+                    if key not in self._warned:
+                        self._warned.add(key)
+                        self._event("WARNING", "decode", "frame.time_invalid",
+                                    f"设备 {r.get('dev')} {warn}", {
+                                        "device": r.get("dev"),
+                                        "dev_full": r.get("dev_full"),
+                                        "type": r.get("type_name"),
+                                        "values": r.get("values"),
+                                    }, port=self.port)
+                    else:
+                        self._event("DEBUG", "decode", "frame.time_invalid_repeat",
+                                    f"设备 {r.get('dev')} {warn}",
+                                    port=self.port)
+                self.rec.add(r)
+
     def run(self) -> None:
         try:
             import serial
@@ -750,77 +824,7 @@ class SerialWorker(threading.Thread):
                                 f"串口读取中断：{self.error}", port=self.port)
                     break
                 if chunk:
-                    self.rec.bytes_in += len(chunk)
-                    self.rx_total += len(chunk)
-                    self._emit("RX", chunk)
-                    buf.extend(chunk)
-                    # 缓冲太大说明一直在等帧尾：保住最后 4 KB，别的丢掉，避免吃内存
-                    if len(buf) > 65536:
-                        stats["resync"] += len(buf) - 4096
-                        del buf[:-4096]
-                    self.rec.max_buf = max(self.rec.max_buf, len(buf))
-                    for pkt in split_frames(buf, stats):
-                        recv_now = dt.datetime.now()
-                        try:
-                            reply, recs = decode_all(pkt, stats, recv_time=recv_now,
-                                                     decoder=self._storage36)
-                        except Exception as exc:   # noqa: BLE001
-                            self.rec.bad += 1
-                            self.rec.dump_bad_frame(pkt)
-                            if self._decode_err_logged < 10:
-                                self._decode_err_logged += 1
-                                self._event("ERROR", "decode", "frame.decode_failed",
-                                            f"解码失败（第 {self._decode_err_logged} 次）："
-                                            f"{type(exc).__name__}: {exc}",
-                                            {"len": len(pkt),
-                                             "hex": pkt.hex(" ").upper()},
-                                            port=self.port)
-                            continue
-                        if reply is not None:
-                            try:
-                                self.rec.add_reply(reply, recv_now)
-                            except Exception:         # noqa: BLE001
-                                pass
-                            if self._reply_cb:
-                                try:
-                                    self._reply_cb(reply)
-                                except Exception:         # noqa: BLE001
-                                    pass
-                            cmd = reply.get("cmd")
-                            timed_data = bool((reply.get("fields") or {}).get("timed_data"))
-                            data_cmd = cmd in (0x0A, 0x06, 0x0E, 0x0F) or timed_data
-                            self._event(
-                                "DEBUG" if data_cmd else "INFO", "reply",
-                                f"reply.0x{int(cmd):02X}" if cmd is not None else "reply",
-                                f"设备 {reply.get('dev_full') or reply.get('dev', '?')} 应答 "
-                                f"0x{int(cmd):02X} {reply.get('cmd_name', '')}："
-                                f"{reply.get('summary', '')}",
-                                {"dev": reply.get("dev"), "dev_full": reply.get("dev_full"),
-                                 "mod": reply.get("mod"), "type_code": reply.get("type_code"),
-                                 "type_name": reply.get("type_name"),
-                                 "cmd": cmd, "cmd_name": reply.get("cmd_name"),
-                                 "payload_hex": reply.get("payload_hex"),
-                                 "tail_hex": reply.get("tail_hex"),
-                                 "summary": reply.get("summary"),
-                                 "raw_hex": reply.get("raw_hex")},
-                                port=self.port)
-                        for r in recs:
-                            for warn in (r.get("warnings") or []):
-                                key = (r.get("dev", "?"), warn.split("（")[0])
-                                if key not in self._warned:
-                                    self._warned.add(key)
-                                    self._event("WARNING", "decode", "frame.time_invalid",
-                                                f"设备 {r.get('dev')} {warn}", {
-                                                    "device": r.get("dev"),
-                                                    "dev_full": r.get("dev_full"),
-                                                    "type": r.get("type_name"),
-                                                    "values": r.get("values"),
-                                                }, port=self.port)
-                                else:
-                                    self._event("DEBUG", "decode", "frame.time_invalid_repeat",
-                                                f"设备 {r.get('dev')} {warn}",
-                                                port=self.port)
-                            self.rec.add(r)
+                    self._consume_rx(buf, stats, chunk)
                 self.rec.frames_ok = stats["frames"]
                 self.rec.resync_bytes = stats["resync"]
                 self.rec.rec_drop = stats.get("rec_drop", 0)
@@ -839,6 +843,114 @@ class SerialWorker(threading.Thread):
                          "resync_bytes": stats.get("resync", 0),
                          "bytes_in": self.rec.bytes_in,
                          "records": len(self.rec.snapshot()),
+                         "bad": self.rec.bad}, port=self.port)
+
+
+class UtcBridgeWorker(SerialWorker):
+    """v1.42：通过 UTC SET.exe 的串口调试工具窗口收发，不直接占用 COM 口。
+
+    - 接收：轮询 UTC 软件接收显示框（HEX 文本），增量还原字节后走与 SerialWorker
+      完全相同的切帧/解码/入库逻辑；
+    - 发送：把数据写进 UTC 软件发送输入框并点「发送」。
+    """
+
+    def __init__(self, rec: Recorder, *, log=None, event_cb=None, reply_cb=None):
+        super().__init__(rec, "UTC SET", 0, log=log, event_cb=event_cb,
+                         reply_cb=reply_cb)
+        self.bridge_port = ""
+        self._poll_s = 0.06
+        self._bridge = None
+
+    def run(self) -> None:
+        try:
+            import utc_bridge as ub
+        except Exception as e:                # noqa: BLE001
+            self.error = f"UTC 桥接模块不可用：{e}"
+            self.rec.status = f"桥接失败：{self.error}"
+            self.opened.set()
+            return
+        buf = bytearray()
+        stats = {"frames": 0, "resync": 0}
+        try:
+            bridge = ub.UtcBridge(require_open=True)
+            bridge.prepare()
+            self._bridge = bridge
+            self.bridge_port = bridge.port_name()
+            self.port = self.bridge_port
+            self.baud = bridge.baud()
+            self.rec.status = f"已连接 UTC 软件（{self.port}）"
+            self._event("INFO", "serial", "serial.opened",
+                        f"已连接 UTC 软件 {self.port}（经 UTC 窗口桥接收发）",
+                        {"bridge": True, "port": self.port, "baud": self.baud},
+                        port=self.port)
+            tracker = ub.MemoTextTracker()
+            tracker.seed(bridge.memo_text())
+            self.opened.set()
+            while not self.stop_flag.is_set():
+                # 1) 发送：把队列里的每一包转到 UTC 软件的发送框
+                while True:
+                    try:
+                        data = self._out.get_nowait()
+                    except queue.Empty:
+                        break
+                    try:
+                        bridge.send_bytes(data)
+                        self.tx_total += len(data)
+                        self._emit("TX", data)
+                    except Exception as e:      # noqa: BLE001
+                        self.error = f"{type(e).__name__}: {e}"
+                        self.rec.status = f"发送失败：{self.error}"
+                        self._event("ERROR", "serial", "serial.send_failed",
+                                    f"经 UTC 软件发送失败：{self.error}",
+                                    {"bytes": len(data), "hex": data.hex(" ").upper(),
+                                     "bridge": True}, port=self.port)
+                        return
+                # 2) 检查 UTC 窗口/串口还在不在
+                if not bridge.window_alive():
+                    self.error = "UTC 软件窗口已关闭"
+                    self.rec.status = "桥接中断：UTC 软件窗口已关闭"
+                    self._event("WARNING", "serial", "serial.bridge_closed",
+                                self.rec.status, port=self.port)
+                    break
+                if not bridge.port_open():
+                    self.error = "UTC 软件串口已关闭"
+                    self.rec.status = "桥接中断：UTC 软件串口已关闭"
+                    self._event("WARNING", "serial", "serial.bridge_port_closed",
+                                self.rec.status, port=self.port)
+                    break
+                try:
+                    chunk = tracker.update(bridge.memo_text())
+                except Exception as e:      # noqa: BLE001
+                    self.error = f"{type(e).__name__}: {e}"
+                    self.rec.status = f"桥接读取失败：{self.error}"
+                    self._event("ERROR", "serial", "serial.bridge_read_failed",
+                                self.rec.status, port=self.port)
+                    break
+                if chunk:
+                    self._consume_rx(buf, stats, chunk)
+                self.rec.frames_ok = stats["frames"]
+                self.rec.resync_bytes = stats["resync"]
+                self.rec.rec_drop = stats.get("rec_drop", 0)
+                time.sleep(self._poll_s)
+        except Exception as e:                # noqa: BLE001
+            self.error = str(e) if str(e) else type(e).__name__
+            self.rec.status = f"桥接失败：{self.error}"
+            self._event("ERROR", "serial", "serial.bridge_failed",
+                        f"连接 UTC 软件失败：{self.error}", port=self.port)
+        finally:
+            self.opened.set()
+            if self.error:
+                if not self.rec.status.startswith("桥接"):
+                    self.rec.status = f"已断开：{self.error}"
+            else:
+                self.rec.status = "已停止"
+            self._event("INFO" if not self.error else "WARNING", "serial",
+                        "serial.closed",
+                        f"UTC 桥接结束 {self.port}" + (f"：{self.error}" if self.error else ""),
+                        {"bridge": True, "frames": stats.get("frames", 0),
+                         "resync_bytes": stats.get("resync", 0),
+                         "bytes_in": self.rec.bytes_in,
+                         "records": len(self.rec.snapshot()) if hasattr(self.rec, "snapshot") else 0,
                          "bad": self.rec.bad}, port=self.port)
 
 
