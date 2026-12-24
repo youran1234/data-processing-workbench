@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.44 · 2026-12-24"
+APP_VERSION = "v1.45 · 2026-12-24"
 
 import pandas as pd  # noqa: E402
 
@@ -49,7 +49,6 @@ import eventlog  # noqa: E402
 import 升级 as upg  # noqa: E402
 import 功能测试 as ft  # noqa: E402
 import 项目管理 as pm  # noqa: E402
-import utc_config as uc  # noqa: E402
 import utc_bridge as ub  # noqa: E402
 
 EVENT_LOG = eventlog.init(APP_DIR / "事件日志", app_name=APP_NAME, version=APP_VERSION)
@@ -135,9 +134,9 @@ def _series_noise_key(key: str) -> bool:
 class App(tk.Tk):
     def __init__(self, demo: str | None = None):
         super().__init__()
-        self.title(f"振弦工作台 {APP_VERSION} —— 实时监测 / 文件解析 / 多文件对比")
-        self.geometry("1320x820")
-        self.minsize(1040, 680)
+        self.title(f"振弦工作台 {APP_VERSION} —— 实时监测 / 分析 / 数据库")
+        self.geometry("1360x840")
+        self.minsize(1080, 700)
         self.configure(bg=BG)
         self.demo = demo
 
@@ -179,7 +178,7 @@ class App(tk.Tk):
 
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", padx=14, pady=(8, 0))
-        tk.Label(bar, text="AI 接口与程序更新在右上角设置", bg=BG, fg=SUB,
+        tk.Label(bar, text="事件日志、AI 接口与程序更新在右上角设置", bg=BG, fg=SUB,
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
         ttk.Button(bar, text="⚙ 设置", command=self.open_settings).pack(side="right")
 
@@ -199,19 +198,20 @@ class App(tk.Tk):
                  font=("Microsoft YaHei UI", 8)).pack(side="right")
 
         self.tab_mon = MonitorTab(nb, self)
-        self.tab_parse = ParseTab(nb, self)
-        self.tab_cmp = CompareTab(nb, self)
+        self.tab_analysis = ttk.Frame(nb)
+        self.analysis_nb = ttk.Notebook(self.tab_analysis)
+        self.analysis_nb.pack(fill="both", expand=True)
+        self.tab_parse = ParseTab(self.analysis_nb, self)
+        self.tab_cmp = CompareTab(self.analysis_nb, self)
+        self.tab_ai = AITab(self.analysis_nb, self)
+        self.analysis_nb.add(self.tab_parse, text="文件解析")
+        self.analysis_nb.add(self.tab_cmp, text="文件对比")
+        self.analysis_nb.add(self.tab_ai, text="AI 分析")
+        self.analysis_nb.bind("<<NotebookTabChanged>>", self._on_analysis_tab)
         self.tab_db = DatabaseTab(nb, self)
-        self.tab_ai = AITab(nb, self)
-        self.tab_log = LogTab(nb, self)
-        self.tab_utc = UTCConfigTab(nb, self)
         nb.add(self.tab_mon, text="① 实时监测")
-        nb.add(self.tab_parse, text="② 文件解析")
-        nb.add(self.tab_cmp, text="③ 多文件对比")
-        nb.add(self.tab_db, text="④ 数据库")
-        nb.add(self.tab_ai, text="⑤ AI 分析")
-        nb.add(self.tab_log, text="⑥ 事件日志")
-        nb.add(self.tab_utc, text="⑦ UTC 配置")
+        nb.add(self.tab_analysis, text="② 分析")
+        nb.add(self.tab_db, text="③ 数据库")
         nb.bind("<<NotebookTabChanged>>", self._on_tab)
         self.nb = nb
         self.log_event("INFO", "app", "app.started",
@@ -386,8 +386,8 @@ class App(tk.Tk):
         try:
             self.tab_db.set_type(code)
             idx = self.nb.index(self.nb.select())
-            if idx != 3:
-                self.nb.select(3)
+            if idx != 2:
+                self.nb.select(2)
             else:
                 self.tab_db.refresh()
         except Exception:
@@ -513,14 +513,18 @@ class App(tk.Tk):
     def _on_tab(self, _event=None) -> None:
         try:
             idx = self.nb.index(self.nb.select())
-            if idx == 3:
+            if idx == 2:
                 self.tab_db.refresh()
-            elif idx == 4:
+            elif idx == 1:
+                self._on_analysis_tab()
+        except Exception:
+            pass
+
+    def _on_analysis_tab(self, _event=None) -> None:
+        try:
+            sub = self.analysis_nb.index(self.analysis_nb.select())
+            if sub == 2:
                 self.tab_ai.refresh()
-            elif idx == 5:
-                self.tab_log.refresh()
-            elif idx == 6:
-                self.tab_utc.on_shown()
         except Exception:
             pass
 
@@ -608,6 +612,12 @@ class App(tk.Tk):
 
     def select_tab(self, index: int) -> None:
         self.nb.select(index)
+
+    def select_analysis_tab(self, index: int = 0) -> None:
+        """切到「② 分析」并选中内部页：0 文件解析 / 1 文件对比 / 2 AI 分析。"""
+        self.nb.select(1)
+        self.analysis_nb.select(index)
+        self._on_tab()
 
     def refresh_db(self) -> None:
         """实时采集写库后，让数据库页跟着刷新。"""
@@ -725,10 +735,19 @@ class MonitorTab(ttk.Frame):
 
         self._build_kpi()
 
-        self.canvas = tk.Canvas(self, bg=CARD, highlightthickness=0)
+        # v1.45：曲线图与右侧操作面板并排；收发栏独立在下方，可上下拖动扩大视图
+        self.body_paned = ttk.Panedwindow(self, orient="vertical")
+        self.body_paned.pack(fill="both", expand=True)
+        self.work = tk.Frame(self.body_paned, bg=BG)
+        self.chart_holder = tk.Frame(self.work, bg=CARD)
+        self.chart_holder.pack(side="left", fill="both", expand=True)
+        self.canvas = tk.Canvas(self.chart_holder, bg=CARD, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Motion>", self.on_move)
         self.canvas.bind("<Leave>", lambda e: self.redraw())
+        self.bottom = tk.Frame(self.body_paned, bg=CARD)
+        self.body_paned.add(self.work, weight=5)
+        self.body_paned.add(self.bottom, weight=4)
 
         self._build_tools()
 
@@ -969,13 +988,13 @@ class MonitorTab(ttk.Frame):
 
     # ---------- 收发工具（串口调试那套）
     def _build_tools(self) -> None:
-        """页面下半部：串口参数 + 发送框 + 收发日志（HEX）。"""
+        """v1.45：左侧曲线 + 右侧操作面板；下方收发栏可上下拖动扩大。"""
         self.var_dbits = tk.StringVar(value="8")
         self.var_parity = tk.StringVar(value="None")
         self.var_stop = tk.StringVar(value="1")
         self.var_flow = tk.StringVar(value="None")
         self.var_hex = tk.BooleanVar(value=True)       # HEX 发送
-        self.var_shown = tk.BooleanVar(value=True)     # 显示收发窗口
+        self.var_shown = tk.BooleanVar(value=True)     # 显示收发栏
         self.var_timer = tk.BooleanVar(value=False)    # 定时发送
         self.var_interval = tk.StringVar(value="1000")
         self._timer_job = None
@@ -994,141 +1013,174 @@ class MonitorTab(ttk.Frame):
         self._auto_log = None
         self._console = None
 
-        box = tk.Frame(self, bg=CARD)
-        box.pack(fill="x", pady=(8, 0))
+        # ---- 曲线图右侧：可滚动的操作面板（发送目标 / 快捷按钮 / 指令 / 手动发送）
+        panel_wrap = tk.Frame(self.work, bg=CARD, width=416)
+        panel_wrap.pack(side="right", fill="y", padx=(8, 0))
+        panel_wrap.pack_propagate(False)
+        panel_canvas = tk.Canvas(panel_wrap, bg=CARD, highlightthickness=0, width=398)
+        psb = ttk.Scrollbar(panel_wrap, orient="vertical", command=panel_canvas.yview)
+        panel_canvas.configure(yscrollcommand=psb.set)
+        psb.pack(side="right", fill="y")
+        panel_canvas.pack(side="left", fill="both", expand=True)
+        panel = tk.Frame(panel_canvas, bg=CARD)
+        pwin = panel_canvas.create_window((0, 0), window=panel, anchor="nw")
+        panel.bind("<Configure>", lambda _e: panel_canvas.configure(scrollregion=panel_canvas.bbox("all")))
+        panel_canvas.bind("<Configure>", lambda e: panel_canvas.itemconfigure(pwin, width=e.width))
+        self.ops_panel = panel
+        self.ops_canvas = panel_canvas
+        inner = tk.Frame(panel, bg=CARD)
+        inner.pack(fill="both", expand=True, padx=8, pady=8)
 
-        # 第一行：串口参数 + 开关
-        row = tk.Frame(box, bg=CARD)
-        row.pack(fill="x", padx=10, pady=(8, 4))
-
-        def lab(t, pad=(0, 4)):
-            tk.Label(row, text=t, bg=CARD, fg=SUB, font=UI).pack(side="left", padx=pad)
-
-        lab("数据位", (10, 4))
-        ttk.Combobox(row, textvariable=self.var_dbits, values=["5", "6", "7", "8"],
-                     width=3, state="readonly").pack(side="left")
-        lab("校验", (10, 4))
-        ttk.Combobox(row, textvariable=self.var_parity,
-                     values=["None", "Even", "Odd", "Mark", "Space"],
-                     width=6, state="readonly").pack(side="left")
-        lab("停止位", (10, 4))
-        ttk.Combobox(row, textvariable=self.var_stop, values=["1", "1.5", "2"],
-                     width=4, state="readonly").pack(side="left")
-        lab("流控", (10, 4))
-        ttk.Combobox(row, textvariable=self.var_flow, values=["None", "RTS/CTS", "XON/XOFF"],
-                     width=8, state="readonly").pack(side="left")
-
-        tk.Checkbutton(row, text="HEX 发送", variable=self.var_hex, bg=CARD, fg=INK,
-                       activebackground=CARD, selectcolor=CARD, font=UI
-                       ).pack(side="left", padx=(14, 4))
-        tk.Checkbutton(row, text="定时发送", variable=self.var_timer, bg=CARD, fg=INK,
+        head = tk.Frame(inner, bg=CARD)
+        head.pack(fill="x")
+        tk.Label(head, text="操作面板", bg=CARD, fg=INK,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        tk.Checkbutton(head, text="显示收发栏", variable=self.var_shown, bg=CARD, fg=SUB,
                        activebackground=CARD, selectcolor=CARD, font=UI,
-                       command=self.toggle_timer).pack(side="left", padx=(6, 2))
-        ttk.Entry(row, textvariable=self.var_interval, width=6).pack(side="left")
-        tk.Label(row, text="ms/次", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(2, 8))
-        ttk.Button(row, text="清空", width=5, command=self.clear_log).pack(side="left")
-        ttk.Button(row, text="保存日志…", command=self.save_log).pack(side="left", padx=(6, 0))
-        ttk.Button(row, text="诊断", width=6, command=self.diagnose).pack(side="left", padx=(6, 0))
-        tk.Button(row, text="串口调试台…", command=self.open_console, relief="flat",
-                  bg="#EEF2FF", fg="#1E3A8A", font=("Microsoft YaHei UI", 9, "bold"),
-                  padx=8).pack(side="left", padx=(6, 0))
-        tk.Checkbutton(row, text="自动落盘", variable=self.var_autolog, bg=CARD, fg=SUB,
-                       activebackground=CARD, selectcolor=CARD, font=UI
-                       ).pack(side="left", padx=(8, 0))
-        tk.Checkbutton(row, text="显示收发窗口", variable=self.var_shown, bg=CARD, fg=SUB,
-                       activebackground=CARD, selectcolor=CARD, font=UI,
-                       command=self._toggle_log).pack(side="right", padx=(0, 10))
+                       command=self._toggle_log).pack(side="right")
 
-        # 第二行：发送目标（与上方接收设备分开，不会随串口数据自动改写）
-        crow = tk.Frame(box, bg=CARD)
-        crow.pack(fill="x", padx=10, pady=(0, 4))
-        tk.Label(crow, text="发送目标", bg=CARD, fg="#1E3A8A",
-                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(10, 8))
-        tk.Label(crow, text="设备编码", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(0, 6))
+        # 发送目标（与上方接收设备分开，不会随串口数据自动改写）
+        r1 = tk.Frame(inner, bg=CARD)
+        r1.pack(fill="x", pady=(6, 4))
+        tk.Label(r1, text="设备编码", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(0, 4))
         self.var_code = tk.StringVar(value="")
-        ent_code = ttk.Entry(crow, textvariable=self.var_code, width=18, font=("Consolas", 9))
+        ent_code = ttk.Entry(r1, textvariable=self.var_code, width=16, font=("Consolas", 9))
         ent_code.pack(side="left")
         ent_code.bind("<KeyRelease>", lambda _e: self._code_changed())
         ent_code.bind("<FocusOut>", lambda _e: self._code_changed())
-        tk.Label(crow, text="通讯号", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(12, 6))
+        tk.Label(r1, text="通讯号", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(8, 4))
         self.var_module = tk.StringVar(value="")
-        ttk.Entry(crow, textvariable=self.var_module, width=13,
+        ttk.Entry(r1, textvariable=self.var_module, width=11,
                   font=("Consolas", 9)).pack(side="left")
-        tk.Label(crow, text="主板号", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(12, 6))
+
+        r2 = tk.Frame(inner, bg=CARD)
+        r2.pack(fill="x", pady=(0, 4))
+        tk.Label(r2, text="主板号", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(0, 4))
         self.var_board = tk.StringVar(value="")
-        tk.Label(crow, textvariable=self.var_board, bg=CARD, fg=INK,
+        tk.Label(r2, textvariable=self.var_board, bg=CARD, fg=INK,
                  font=("Consolas", 9)).pack(side="left")
-        tk.Label(crow, text="设备名称", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(10, 4))
+        tk.Label(r2, text="名称", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(8, 4))
         self.var_name = tk.StringVar(value="")
-        tk.Label(crow, textvariable=self.var_name, bg=CARD, fg="#166534",
+        tk.Label(r2, textvariable=self.var_name, bg=CARD, fg="#166534",
                  font=("Consolas", 10, "bold"), width=5, anchor="w").pack(side="left")
-        tk.Label(crow, text="类型", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(8, 4))
+        tk.Label(r2, text="类型", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(6, 4))
         self.var_sensor_type = tk.StringVar(value="自动识别")
         self.var_broadcast = tk.BooleanVar(value=False)
-        self.cb_sensor = ttk.Combobox(crow, textvariable=self.var_sensor_type,
-                                      values=ep.sensor_choices(), width=12, state="readonly")
+        self.cb_sensor = ttk.Combobox(r2, textvariable=self.var_sensor_type,
+                                      values=ep.sensor_choices(), width=11, state="readonly")
         self.cb_sensor.pack(side="left")
         self.cb_sensor.bind("<<ComboboxSelected>>", lambda _e: self._sensor_type_changed())
+
         # 快捷按钮区（v1.34）：按 配置\主页快捷按钮.json 渲染，可再 ⚙ 设置里增删
-        self._quick_btns_frame = tk.Frame(crow, bg=CARD)
-        self._quick_btns_frame.pack(side="left", padx=(14, 0))
+        self._quick_btns_frame = tk.Frame(inner, bg=CARD)
+        self._quick_btns_frame.pack(fill="x", pady=(2, 2))
         self._quick_btns: list[tk.Button] = []
         self._refresh_quick_buttons()
-        tk.Button(crow, text="功能测试…", command=self.open_func_test, width=9,
-                  bg="#0E7490", fg="white", relief="flat",
-                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(8, 4))
-        tk.Button(crow, text="定时采集…", command=self.open_timer, width=10,
-                  bg="#7C3AED", fg="white", relief="flat",
-                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 6))
-        tk.Button(crow, text="取当前", command=self._copy_rx_target, width=6,
-                  relief="flat", bg="#EEF2FF", fg="#1E3A8A",
-                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 10))
 
-        # 第三行：主页直接选指令 + 编辑参数（v1.27）
-        cmdrow = tk.Frame(box, bg=CARD)
-        cmdrow.pack(fill="x", padx=10, pady=(0, 4))
-        tk.Label(cmdrow, text="指令", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(10, 6))
+        # 功能测试 / 定时采集 / 取当前
+        act = tk.Frame(inner, bg=CARD)
+        act.pack(fill="x", pady=(2, 4))
+        tk.Button(act, text="功能测试…", command=self.open_func_test, width=9,
+                  bg="#0E7490", fg="white", relief="flat",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 4))
+        tk.Button(act, text="定时采集…", command=self.open_timer, width=10,
+                  bg="#7C3AED", fg="white", relief="flat",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 4))
+        tk.Button(act, text="取当前", command=self._copy_rx_target, width=6,
+                  relief="flat", bg="#EEF2FF", fg="#1E3A8A",
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+
+        tk.Label(inner, text="指令下发", bg=CARD, fg="#1E3A8A",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", pady=(6, 2))
+        cmdrow = tk.Frame(inner, bg=CARD)
+        cmdrow.pack(fill="x", pady=(0, 4))
+        tk.Label(cmdrow, text="指令", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(0, 4))
         self.var_home_cmd = tk.StringVar(value="")
         self.cb_home_cmd = ttk.Combobox(cmdrow, textvariable=self.var_home_cmd,
-                                        state="readonly", width=22)
+                                        state="readonly", width=18)
         self.cb_home_cmd.pack(side="left")
         self.cb_home_cmd.bind("<<ComboboxSelected>>", lambda _e: self._home_cmd_picked())
-        tk.Label(cmdrow, text="参数(HEX)", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(12, 6))
+        tk.Label(cmdrow, text="参数(HEX)", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(8, 4))
         self.var_home_param = tk.StringVar(value="")
         self.ent_home_param = ttk.Entry(cmdrow, textvariable=self.var_home_param,
-                                        width=20, font=("Consolas", 9))
-        self.ent_home_param.pack(side="left")
+                                        width=10, font=("Consolas", 9))
+        self.ent_home_param.pack(side="left", fill="x", expand=True)
         self.ent_home_param.bind("<KeyRelease>", lambda _e: self._home_cmd_hint())
         self.ent_home_param.bind("<Return>", lambda _e: self.send_command())
-        tk.Button(cmdrow, text="发送指令", command=self.send_command, width=9,
+
+        act2 = tk.Frame(inner, bg=CARD)
+        act2.pack(fill="x", pady=(0, 4))
+        tk.Button(act2, text="发送指令", command=self.send_command, width=9,
                   bg="#1F4E78", fg="white", relief="flat",
-                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(8, 10))
-        tk.Checkbutton(cmdrow, text="广播", variable=self.var_broadcast,
+                  font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        tk.Checkbutton(act2, text="广播", variable=self.var_broadcast,
                        bg=CARD, fg="#B45309", activebackground=CARD,
                        selectcolor=CARD,
-                       command=self._home_broadcast_changed).pack(side="left", padx=(0, 8))
+                       command=self._home_broadcast_changed).pack(side="left", padx=(8, 0))
         self.var_home_cmd_hint = tk.StringVar(value="")
-        tk.Label(box, textvariable=self.var_home_cmd_hint, bg=CARD, fg=SUB,
+        tk.Label(inner, textvariable=self.var_home_cmd_hint, bg=CARD, fg=SUB,
                  font=("Microsoft YaHei UI", 8), anchor="w", justify="left",
-                 wraplength=1050).pack(fill="x", padx=14, pady=(0, 4))
+                 wraplength=372).pack(fill="x", pady=(0, 4))
 
-        # 第四行：发送输入
-        srow = tk.Frame(box, bg=CARD)
-        srow.pack(fill="x", padx=10, pady=(0, 6))
-        tk.Label(srow, text="发送", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(10, 6))
+        tk.Label(inner, text="手动发送", bg=CARD, fg="#1E3A8A",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", pady=(4, 2))
+        srow = tk.Frame(inner, bg=CARD)
+        srow.pack(fill="x", pady=(0, 4))
+        tk.Label(srow, text="发送", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(0, 4))
         self.var_send = tk.StringVar(value="")
         self.ent_send = ttk.Entry(srow, textvariable=self.var_send, font=("Consolas", 9))
         self.ent_send.pack(side="left", fill="x", expand=True)
         self.ent_send.bind("<Return>", lambda _e: self.send_now())
-        self.btn_send = tk.Button(srow, text="发送", command=self.send_now, width=8,
+        self.btn_send = tk.Button(srow, text="发送", command=self.send_now, width=6,
                                   bg="#1F4E78", fg="white", relief="flat",
                                   font=("Microsoft YaHei UI", 9, "bold"))
-        self.btn_send.pack(side="left", padx=(8, 10))
+        self.btn_send.pack(side="left", padx=(6, 4))
+        tk.Checkbutton(srow, text="HEX 发送", variable=self.var_hex, bg=CARD, fg=INK,
+                       activebackground=CARD, selectcolor=CARD, font=UI).pack(side="left")
 
-        # 第三行：日志
-        self.log_frame = tk.Frame(box, bg=CARD)
-        self.log_frame.pack(fill="both", expand=False, padx=10, pady=(0, 8))
-        self.log_text = tk.Text(self.log_frame, height=7, wrap="none",
+        # ---- 底部收发栏：串口参数 / 日志操作按钮 / 加大的收发视图
+        tb1 = tk.Frame(self.bottom, bg=CARD)
+        tb1.pack(fill="x", padx=10, pady=(6, 2))
+
+        def lab(t, pad=(0, 4)):
+            tk.Label(tb1, text=t, bg=CARD, fg=SUB, font=UI).pack(side="left", padx=pad)
+
+        lab("数据位", (4, 4))
+        ttk.Combobox(tb1, textvariable=self.var_dbits, values=["5", "6", "7", "8"],
+                     width=3, state="readonly").pack(side="left")
+        lab("校验", (10, 4))
+        ttk.Combobox(tb1, textvariable=self.var_parity,
+                     values=["None", "Even", "Odd", "Mark", "Space"],
+                     width=6, state="readonly").pack(side="left")
+        lab("停止位", (10, 4))
+        ttk.Combobox(tb1, textvariable=self.var_stop, values=["1", "1.5", "2"],
+                     width=4, state="readonly").pack(side="left")
+        lab("流控", (10, 4))
+        ttk.Combobox(tb1, textvariable=self.var_flow, values=["None", "RTS/CTS", "XON/XOFF"],
+                     width=8, state="readonly").pack(side="left")
+        tk.Checkbutton(tb1, text="定时发送", variable=self.var_timer, bg=CARD, fg=INK,
+                       activebackground=CARD, selectcolor=CARD, font=UI,
+                       command=self.toggle_timer).pack(side="left", padx=(12, 2))
+        ttk.Entry(tb1, textvariable=self.var_interval, width=6).pack(side="left")
+        tk.Label(tb1, text="ms/次", bg=CARD, fg=SUB, font=UI).pack(side="left", padx=(2, 4))
+
+        tb2 = tk.Frame(self.bottom, bg=CARD)
+        tb2.pack(fill="x", padx=10, pady=(0, 4))
+        tk.Label(tb2, text="收发栏", bg=CARD, fg=INK,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(4, 8))
+        ttk.Button(tb2, text="清空", width=5, command=self.clear_log).pack(side="left")
+        ttk.Button(tb2, text="保存日志…", command=self.save_log).pack(side="left", padx=(6, 0))
+        ttk.Button(tb2, text="诊断", width=6, command=self.diagnose).pack(side="left", padx=(6, 0))
+        tk.Button(tb2, text="串口调试台…", command=self.open_console, relief="flat",
+                  bg="#EEF2FF", fg="#1E3A8A", font=("Microsoft YaHei UI", 9, "bold"),
+                  padx=8).pack(side="left", padx=(6, 0))
+        tk.Checkbutton(tb2, text="自动落盘", variable=self.var_autolog, bg=CARD, fg=SUB,
+                       activebackground=CARD, selectcolor=CARD, font=UI
+                       ).pack(side="left", padx=(8, 0))
+
+        self.log_frame = tk.Frame(self.bottom, bg=CARD)
+        self.log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        self.log_text = tk.Text(self.log_frame, height=11, wrap="none",
                                 font=("Consolas", 9), bg="#0F172A", fg="#D1D5DB",
                                 insertbackground="#D1D5DB", relief="flat")
         ys = ttk.Scrollbar(self.log_frame, orient="vertical", command=self.log_text.yview)
@@ -1233,12 +1285,6 @@ class MonitorTab(ttk.Frame):
         # 0x36 区间读（155 字节）等数据块必须完整落盘，否则事后无法从日志解析；
         # 界面只显示最近 2000 行，完整 HEX 行不会无限占用控件。
         text = " ".join(f"{b:02X}" for b in data)
-        utc_tab = getattr(self.app, "tab_utc", None)
-        if utc_tab is not None:
-            try:
-                utc_tab.feed_serial(direction, data)   # 线程安全入队，供 UTC 页共享显示
-            except Exception:                           # noqa: BLE001
-                pass
         try:
             self.after(0, lambda: self.log(direction, text))
         except Exception:                               # noqa: BLE001
@@ -1273,9 +1319,19 @@ class MonitorTab(ttk.Frame):
 
     def _toggle_log(self) -> None:
         if self.var_shown.get():
-            self.log_frame.pack(fill="both", expand=False, padx=10, pady=(0, 8))
+            if not self.log_frame.winfo_manager():
+                self.log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+            try:
+                if str(self.bottom) not in self.body_paned.panes():
+                    self.body_paned.add(self.bottom, weight=4)
+            except Exception:
+                pass
         else:
             self.log_frame.pack_forget()
+            try:
+                self.body_paned.forget(self.bottom)
+            except Exception:
+                pass
 
     def _parse_send(self, text: str | None = None) -> bytes:
         raw = self.var_send.get() if text is None else text
@@ -1563,15 +1619,19 @@ class MonitorTab(ttk.Frame):
             b.destroy()
         self._quick_btns = []
         items = dk.load_home_buttons(APP_DIR / "配置" / "主页快捷按钮.json")
-        for spec in items:
+        cols = 4
+        for col in range(cols):
+            self._quick_btns_frame.grid_columnconfigure(col, weight=1)
+        for idx, spec in enumerate(items):
             txt = spec.get("label") or spec.get("code", "")
             if len(txt) > 6:
                 txt = txt[:5] + "…"
-            btn = tk.Button(self._quick_btns_frame, text=txt, width=7,
+            btn = tk.Button(self._quick_btns_frame, text=txt, width=8,
                             command=lambda s=dict(spec): self._run_home_button(s),
                             bg="#0B5FA5", fg="white", relief="flat",
                             font=("Microsoft YaHei UI", 9, "bold"))
-            btn.pack(side="left", padx=(0, 6))
+            btn.grid(row=idx // cols, column=idx % cols, sticky="ew",
+                     padx=(0, 4), pady=(0, 4))
             self._quick_btns.append(btn)
 
     def _run_home_button(self, spec: dict) -> None:
@@ -1760,12 +1820,6 @@ class MonitorTab(ttk.Frame):
         self.update_meta()
         self._serial_source = ""
         self._serial_transport = ""
-        utc_tab = getattr(self.app, "tab_utc", None)
-        if utc_tab is not None:
-            try:
-                utc_tab.on_serial_closed()
-            except Exception:                       # noqa: BLE001
-                pass
         self.app.say("已停止采集")
 
     def _port_error(self, err: str) -> None:
@@ -1946,19 +2000,6 @@ class MonitorTab(ttk.Frame):
             return False
         return self._launch_serial(port, baud, dbits, parity, stop,
                                    self.var_flow.get(), source="console")
-
-    def open_serial_utc(self, port: str, dtr: bool = True, rts: bool = True) -> bool:
-        """由 UTC 配置页调用：用 9600 8N1 + DTR/RTS 打开共享串口（不写数据库）。"""
-        port = (port or "").strip()
-        if not port:
-            messagebox.showwarning("没选串口", "先在下拉框里选一个 COM 口（没有就点「刷新」）。")
-            return False
-        if self.worker is not None:
-            self.stop_worker()
-        return self._launch_serial(port, uc.UTC_CONFIG_BAUD, uc.UTC_CONFIG_BYTESIZE,
-                                   uc.UTC_CONFIG_PARITY, float(uc.UTC_CONFIG_STOPBITS),
-                                   "None", dtr=dtr, rts=rts, source="utc",
-                                   prefix="UTC", db_enabled=False)
 
     def replay(self) -> None:
         path = filedialog.askopenfilename(title="选择要回放的 CSV",
@@ -5260,6 +5301,7 @@ class SettingsDialog(tk.Toplevel):
 
     PAGES = [("ai", "AI 接口"), ("buttons", "主页快捷按钮"),
              ("intervals", "命令间隔"), ("ftest", "功能测试"),
+             ("log", "事件日志"),
              ("update", "程序更新")]
 
     def __init__(self, master, cfg_path: Path, on_saved=None,
@@ -5288,7 +5330,7 @@ class SettingsDialog(tk.Toplevel):
         head.pack(side="top", fill="x")
         tk.Label(head, text="设置", bg=BG, fg=INK,
                  font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
-        tk.Label(head, text="左侧按类型切换；窗口可拖动放大，页面内容可滚动查看。",
+        tk.Label(head, text="左侧按类型切换；事件日志已移至此处；窗口可拖动放大，页面内容可滚动查看。",
                  bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)
                  ).pack(side="left", padx=(12, 0))
 
@@ -5323,11 +5365,12 @@ class SettingsDialog(tk.Toplevel):
         self._build_buttons_page()
         self._build_intervals_page()
         self._build_ftest_page()
+        self._build_log_page()
         self._build_update_page()
         self.show_page("ai")
 
-        self.geometry("920x660")
-        self.minsize(780, 560)
+        self.geometry("1080x700")
+        self.minsize(900, 560)
         self.update_idletasks()
         x = master.winfo_rootx() + max(0, (master.winfo_width() - self.winfo_width()) // 2)
         y = master.winfo_rooty() + max(40, (master.winfo_height() - self.winfo_height()) // 3)
@@ -5370,6 +5413,34 @@ class SettingsDialog(tk.Toplevel):
             else:
                 b.configure(bg="#EEF2FF", fg="#1F4E78", activebackground="#DBEAFE")
         self._cur_page = key
+        if key == "log":
+            try:
+                self.log_tab.refresh()
+            except Exception:
+                pass
+
+    def _build_log_page(self) -> None:
+        """事件日志页（v1.45：从主 Notebook 移入设置，保留全部历史/导入/导出功能）。"""
+        outer = tk.Frame(self._host, bg=BG)
+        self._page_frames["log"] = outer
+        self.log_tab = LogTab(outer, self.master)
+        self.log_tab.pack(fill="both", expand=True)
+
+    def destroy(self) -> None:
+        try:
+            if hasattr(self, "log_tab"):
+                self.log_tab.cleanup()
+        except Exception:
+            pass
+        try:
+            self.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        super().destroy()
 
     # -------------------------------------------------- 页 1：AI 接口
     def _build_ai_page(self) -> None:
@@ -6918,763 +6989,6 @@ class DebugConsole(tk.Toplevel):
         self.destroy()
 
 
-class UTCConfigTab(ttk.Frame):
-    """⑦ UTC 配置（v1.41）：把 UTC SET.exe 的「UTC配置工具」原生集成进来。
-
-    · 与「① 实时监测」共用同一个串口（MonitorTab.worker），不会两个页签
-      各开一个端口；可在控制台打开，也可在本页以 9600 8N1 + DTR/RTS 打开。
-    · 读/写配置帧按 UTC SET.exe V4.0 反汇编协议生成；读回答按 26 字节
-      配置应答解析并回填表单。
-    · 所有串口收发字节同时送到本页右栏与①页收发窗口；透明数据收发
-      （向 UTC/接收端设备发原始指令、收采集数据）在①页进行，本页也提供
-      「原始HEX」快速发送入口。
-    """
-
-    def __init__(self, parent, app):
-        super().__init__(parent, padding=(10, 8))
-        self.app = app
-        self.mon: MonitorTab = app.tab_mon
-        self._cfg_path = APP_DIR / "配置" / "UTC配置.json"
-        self._cfg = uc.load_config_file(self._cfg_path)
-        self._q: queue.Queue = queue.Queue()
-        self._parser = uc.UtcResponseParser()
-        self._pending = ""              # "" / "read" / "write"
-        self._pending_until = 0.0
-        self._poll_job = None
-        self._read_job = None
-        self._closed = False
-        self._sync_guard = False
-
-        self.var_model = tk.StringVar(value=self._cfg.model)
-        self.var_freq = tk.StringVar(value=f"{self._cfg.freq_mhz:g}")
-        self.var_air = tk.StringVar()
-        self.var_power = tk.StringVar()
-        self.var_baud_mod = tk.StringVar()
-        self.var_parity = tk.StringVar()
-        self.var_wake = tk.StringVar()
-        self.var_delay = tk.StringVar(value=str(self._cfg.delay_ms))
-        self.var_fec = tk.BooleanVar(value=self._cfg.fec)
-        self.var_local = tk.StringVar(value=str(self._cfg.local_addr))
-        self.var_local_hex = tk.StringVar(value=f"{self._cfg.local_addr:02X}")
-        self.var_target = tk.StringVar(value=str(self._cfg.target_addr))
-        self.var_target_hex = tk.StringVar(value=f"{self._cfg.target_addr:02X}")
-        self.var_pktlen = tk.StringVar(value=str(self._cfg.packet_len))
-        self.var_complete = tk.BooleanVar(value=self._cfg.complete)
-        self.var_field = tk.BooleanVar(value=self._cfg.field_strength)
-        self.var_carrier = tk.BooleanVar(value=self._cfg.carrier_sense)
-        self.var_version = tk.StringVar(value="—")
-        self.var_status = tk.StringVar(value="就绪：在①页打开端口，或点本页「打开UTC端口」；读取/写入配置需 UTC 配置端口（9600 8N1 + DTR/RTS）")
-        self.var_port_state = tk.StringVar(value="端口未打开")
-        self.var_raw = tk.StringVar()
-
-        self._build()
-        self._set_cfg(self._cfg)
-        self._refresh_port_values()
-        self._sync_port_state()
-        self.var_local.trace_add("write", lambda *_: self._addr_sync("local"))
-        self.var_local_hex.trace_add("write", lambda *_: self._addr_sync("local_hex"))
-        self.var_target.trace_add("write", lambda *_: self._addr_sync("target"))
-        self.var_target_hex.trace_add("write", lambda *_: self._addr_sync("target_hex"))
-        self._poll_job = self.after(100, self._tick)
-
-    # ------------------------------------------------------------ 界面
-    def _build(self) -> None:
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
-
-        head = tk.Frame(self, bg=BG)
-        head.grid(row=0, column=0, sticky="ew")
-        tk.Label(head, text="UTC 无线模块配置", bg=BG, fg=INK,
-                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
-        tk.Label(head, text="等价于 UTC SET.exe V4.0 的「UTC配置工具」，与①实时监测共享同一个串口",
-                 bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(8, 0))
-
-        bar = tk.Frame(self, bg=CARD, highlightbackground=GRID, highlightthickness=1)
-        bar.grid(row=1, column=0, sticky="ew", pady=(6, 6))
-        bi = tk.Frame(bar, bg=CARD)
-        bi.pack(fill="x", padx=10, pady=8)
-        tk.Label(bi, text="串口", bg=CARD, fg=SUB, font=UI).pack(side="left")
-        self.cb_port = ttk.Combobox(bi, textvariable=self.mon.var_port, width=9, values=())
-        self.cb_port.pack(side="left", padx=(4, 4))
-        ttk.Button(bi, text="刷新", width=5, command=self._refresh_ports).pack(side="left")
-        self.btn_open = ttk.Button(bi, text="打开UTC端口", command=self.open_port)
-        self.btn_open.pack(side="left", padx=(8, 4))
-        self.btn_close = ttk.Button(bi, text="关闭端口", command=self.close_port)
-        self.btn_close.pack(side="left", padx=(0, 10))
-        self.dot = tk.Label(bi, text="●", bg=CARD, fg="#9CA3AF",
-                            font=("Microsoft YaHei UI", 11))
-        self.dot.pack(side="left")
-        tk.Label(bi, textvariable=self.var_port_state, bg=CARD, fg=INK,
-                 font=UI).pack(side="left", padx=(2, 0))
-        tk.Label(bi, text="UTC配置：9600 8N1 · DTR/RTS 使能", bg=CARD, fg=SUB,
-                 font=("Microsoft YaHei UI", 8)).pack(side="right")
-
-        body = tk.Frame(self, bg=BG)
-        body.grid(row=2, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=0)
-        body.columnconfigure(1, weight=1)
-        body.rowconfigure(0, weight=1)
-
-        form = tk.LabelFrame(body, text=" 无线模块参数设置 ", bg=CARD, fg=SUB,
-                             font=("Microsoft YaHei UI", 9, "bold"), bd=1, relief="groove")
-        form.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        f = tk.Frame(form, bg=CARD)
-        f.pack(fill="both", expand=True, padx=10, pady=8)
-
-        def lab(text: str, r: int, c: int, **kw) -> tk.Label:
-            lb = tk.Label(f, text=text, bg=CARD, fg=INK, font=UI)
-            lb.grid(row=r, column=c, sticky="w", padx=(0, 6), pady=4, **kw)
-            return lb
-
-        lab("无线模块型号", 0, 0)
-        self.cb_model = ttk.Combobox(f, textvariable=self.var_model, values=uc.MODELS,
-                                     state="readonly", width=18)
-        self.cb_model.grid(row=0, column=1, sticky="w", pady=4)
-        lab("无线模块版本", 0, 2)
-        tk.Label(f, textvariable=self.var_version, bg=CARD, fg="#1F4E78", font=UI,
-                 width=18, anchor="w").grid(row=0, column=3, sticky="w", pady=4)
-
-        lab("射频工作频率", 1, 0)
-        fr = tk.Frame(f, bg=CARD)
-        fr.grid(row=1, column=1, sticky="w", pady=4)
-        tk.Entry(fr, textvariable=self.var_freq, width=10, font=UI).pack(side="left")
-        tk.Label(fr, text="MHz", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(
-            side="left", padx=(4, 0))
-        lab("射频发射功率", 1, 2)
-        self.cb_power = ttk.Combobox(f, textvariable=self.var_power, values=uc.POWERS,
-                                     state="readonly", width=16)
-        self.cb_power.grid(row=1, column=3, sticky="w", pady=4)
-
-        lab("射频空中速率", 2, 0)
-        self.cb_air = ttk.Combobox(f, textvariable=self.var_air, values=uc.AIR_RATES,
-                                   state="readonly", width=16)
-        self.cb_air.grid(row=2, column=1, sticky="w", pady=4)
-        lab("串口波特率", 2, 2)
-        self.cb_baud_mod = ttk.Combobox(f, textvariable=self.var_baud_mod, values=uc.BAUDS,
-                                        state="readonly", width=16)
-        self.cb_baud_mod.grid(row=2, column=3, sticky="w", pady=4)
-
-        lab("串口奇偶校验", 3, 0)
-        self.cb_parity = ttk.Combobox(f, textvariable=self.var_parity, values=uc.PARITIES,
-                                      state="readonly", width=16)
-        self.cb_parity.grid(row=3, column=1, sticky="w", pady=4)
-        lab("唤醒时间间隔", 3, 2)
-        self.cb_wake = ttk.Combobox(f, textvariable=self.var_wake, values=uc.WAKE_TIMES,
-                                    state="readonly", width=16)
-        self.cb_wake.grid(row=3, column=3, sticky="w", pady=4)
-
-        lab("延时触发时间", 4, 0)
-        dr = tk.Frame(f, bg=CARD)
-        dr.grid(row=4, column=1, sticky="w", pady=4)
-        tk.Entry(dr, textvariable=self.var_delay, width=10, font=UI).pack(side="left")
-        tk.Label(dr, text="ms", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(
-            side="left", padx=(4, 0))
-        lab("纠错编码使能", 4, 2)
-        tk.Checkbutton(f, variable=self.var_fec, bg=CARD, activebackground=CARD,
-                       highlightthickness=0, bd=0).grid(row=4, column=3, sticky="w", pady=4)
-
-        lab("本机地址", 5, 0)
-        ar = tk.Frame(f, bg=CARD)
-        ar.grid(row=5, column=1, sticky="w", pady=4)
-        tk.Label(ar, text="十进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
-        tk.Entry(ar, textvariable=self.var_local, width=6, font=UI).pack(side="left", padx=(4, 8))
-        tk.Label(ar, text="十六进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
-        tk.Entry(ar, textvariable=self.var_local_hex, width=5, font=UI).pack(side="left", padx=(4, 0))
-
-        lab("包长设定", 5, 2)
-        pkt = tk.Frame(f, bg=CARD)
-        pkt.grid(row=5, column=3, sticky="w", pady=4)
-        for L in uc.PACKET_LENGTHS:
-            tk.Radiobutton(pkt, text=str(L), variable=self.var_pktlen, value=str(L),
-                           bg=CARD, activebackground=CARD, fg=INK, font=("Microsoft YaHei UI", 8),
-                           highlightthickness=0, bd=0).pack(side="left", padx=(0, 2))
-
-        lab("目标地址", 6, 0)
-        tr = tk.Frame(f, bg=CARD)
-        tr.grid(row=6, column=1, sticky="w", pady=4)
-        tk.Label(tr, text="十进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
-        tk.Entry(tr, textvariable=self.var_target, width=6, font=UI).pack(side="left", padx=(4, 8))
-        tk.Label(tr, text="十六进制", bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left")
-        tk.Entry(tr, textvariable=self.var_target_hex, width=5, font=UI).pack(side="left", padx=(4, 0))
-
-        opts = tk.Frame(f, bg=CARD)
-        opts.grid(row=7, column=0, columnspan=4, sticky="w", pady=(8, 2))
-        for text, var in (("包完整模式", self.var_complete),
-                          ("场强检测", self.var_field),
-                          ("载波监听", self.var_carrier)):
-            tk.Checkbutton(opts, text=text, variable=var, bg=CARD, activebackground=CARD,
-                           fg=INK, font=UI, highlightthickness=0, bd=0).pack(side="left", padx=(0, 12))
-
-        btns = tk.Frame(f, bg=CARD)
-        btns.grid(row=8, column=0, columnspan=4, sticky="w", pady=(10, 2))
-        self.btn_read = tk.Button(btns, text="读取配置(R)", command=self.read_config, width=15,
-                                  bg="#1F4E78", fg="white", relief="flat",
-                                  font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2")
-        self.btn_read.pack(side="left", padx=(0, 10))
-        self.btn_write = tk.Button(btns, text="写入配置(W)", command=self.write_config, width=15,
-                                   bg="#166534", fg="white", relief="flat",
-                                   font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2")
-        self.btn_write.pack(side="left")
-
-        tk.Label(f, text="读取/写入使用 UTC SET 协议；「串口波特率」是模块数据口波特率，配置口固定 9600 8N1 + DTR/RTS。",
-                 bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8),
-                 wraplength=520, justify="left").grid(row=9, column=0, columnspan=4, sticky="w", pady=(8, 0))
-
-        right = tk.LabelFrame(body, text=" 共享收发日志（控制台 ↔ UTC配置 ↔ 接收端设备） ", bg=CARD,
-                              fg=SUB, font=("Microsoft YaHei UI", 9, "bold"), bd=1, relief="groove")
-        right.grid(row=0, column=1, sticky="nsew")
-        right.rowconfigure(0, weight=1)
-        right.columnconfigure(0, weight=1)
-        logf = tk.Frame(right, bg=CARD)
-        logf.pack(fill="both", expand=True, padx=8, pady=(8, 4))
-        self.log_text = tk.Text(logf, height=20, bg="#0B1220", fg="#CBD5E1",
-                                insertbackground="white", relief="flat", wrap="word",
-                                font=("Consolas", 9), state="disabled")
-        ysb = tk.Scrollbar(logf, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=ysb.set)
-        self.log_text.pack(side="left", fill="both", expand=True)
-        ysb.pack(side="right", fill="y")
-        self.log_text.tag_configure("info", foreground="#94A3B8")
-        self.log_text.tag_configure("TX", foreground="#60A5FA")
-        self.log_text.tag_configure("RX", foreground="#4ADE80")
-        self.log_text.tag_configure("ERR", foreground="#F87171")
-
-        rawrow = tk.Frame(right, bg=CARD)
-        rawrow.pack(fill="x", padx=8, pady=(0, 8))
-        tk.Label(rawrow, text="原始HEX", bg=CARD, fg=SUB, font=UI).pack(side="left")
-        tk.Entry(rawrow, textvariable=self.var_raw, font=("Consolas", 9), width=30).pack(
-            side="left", padx=(4, 4))
-        ttk.Button(rawrow, text="发送", width=6, command=self.send_raw_click).pack(side="left")
-        ttk.Button(rawrow, text="清空日志", command=self.clear_log).pack(side="right")
-
-        self.lbl_status = tk.Label(self, textvariable=self.var_status, bg=BG, fg=SUB,
-                                   anchor="w", justify="left", font=("Microsoft YaHei UI", 8))
-        self.lbl_status.grid(row=3, column=0, sticky="ew", pady=(4, 0))
-
-    # ------------------------------------------------------------ 配置读写
-    def _set_cfg(self, cfg: uc.UtcConfig) -> None:
-        self._cfg = cfg
-        self.var_model.set(cfg.model)
-        self.var_freq.set(f"{float(cfg.freq_mhz):g}")
-        self._combo_current(self.cb_air, cfg.air_rate)
-        self._combo_current(self.cb_power, cfg.power)
-        self._combo_current(self.cb_baud_mod, cfg.baud)
-        self._combo_current(self.cb_parity, cfg.parity)
-        self._combo_current(self.cb_wake, cfg.wake)
-        self.var_delay.set(str(cfg.delay_ms))
-        self.var_fec.set(bool(cfg.fec))
-        self._set_addr("local", cfg.local_addr)
-        self._set_addr("target", cfg.target_addr)
-        self.var_pktlen.set(str(cfg.packet_len))
-        self.var_complete.set(bool(cfg.complete))
-        self.var_field.set(bool(cfg.field_strength))
-        self.var_carrier.set(bool(cfg.carrier_sense))
-
-    @staticmethod
-    def _combo_current(cb: ttk.Combobox, index: int) -> None:
-        vals = cb.cget("values")
-        try:
-            n = len(vals)
-        except TypeError:
-            n = len(uc.AIR_RATES)
-        if n:
-            cb.current(max(0, min(int(index), n - 1)))
-
-    def _set_addr(self, which: str, addr: int) -> None:
-        self._sync_guard = True
-        try:
-            if which == "local":
-                self.var_local.set(str(int(addr)))
-                self.var_local_hex.set(f"{int(addr):02X}")
-            else:
-                self.var_target.set(str(int(addr)))
-                self.var_target_hex.set(f"{int(addr):02X}")
-        finally:
-            self._sync_guard = False
-
-    def _addr_sync(self, kind: str) -> None:
-        if self._sync_guard:
-            return
-        self._sync_guard = True
-        try:
-            if kind == "local":
-                try:
-                    v = int(self.var_local.get().strip(), 10)
-                except ValueError:
-                    return
-                if 0 <= v <= 255:
-                    self.var_local_hex.set(f"{v:02X}")
-            elif kind == "local_hex":
-                t = self.var_local_hex.get().strip().upper().replace("0X", "")
-                try:
-                    v = int(t, 16)
-                except ValueError:
-                    return
-                if 0 <= v <= 255:
-                    self.var_local.set(str(v))
-            elif kind == "target":
-                try:
-                    v = int(self.var_target.get().strip(), 10)
-                except ValueError:
-                    return
-                if 0 <= v <= 255:
-                    self.var_target_hex.set(f"{v:02X}")
-            elif kind == "target_hex":
-                t = self.var_target_hex.get().strip().upper().replace("0X", "")
-                try:
-                    v = int(t, 16)
-                except ValueError:
-                    return
-                if 0 <= v <= 255:
-                    self.var_target.set(str(v))
-        finally:
-            self._sync_guard = False
-
-    @staticmethod
-    def _addr_int(var: tk.StringVar, name: str) -> int:
-        try:
-            v = int(var.get().strip(), 10)
-        except ValueError as exc:
-            raise ValueError(f"{name}要是 0~255 的十进制整数") from exc
-        if not 0 <= v <= 255:
-            raise ValueError(f"{name}要是 0~255 的整数")
-        return v
-
-    def _collect_cfg(self) -> uc.UtcConfig:
-        try:
-            freq = float(self.var_freq.get().strip())
-        except ValueError as exc:
-            raise ValueError("射频工作频率要是数字（MHz），例如 433.92") from exc
-        try:
-            delay = int(self.var_delay.get().strip(), 10)
-        except ValueError as exc:
-            raise ValueError("延时触发时间要是 0~255 的整数（ms）") from exc
-        def idx(cb: ttk.Combobox, name: str) -> int:
-            i = cb.current()
-            if i < 0:
-                raise ValueError(f"请选择{name}")
-            return i
-        try:
-            pkt = int(self.var_pktlen.get().strip())
-        except ValueError as exc:
-            raise ValueError("包长设定请选择 2/4/8/16/32/64") from exc
-        cfg = uc.UtcConfig(
-            model=self.var_model.get().strip(),
-            freq_mhz=freq,
-            air_rate=idx(self.cb_air, "射频空中速率"),
-            power=idx(self.cb_power, "射频发射功率"),
-            baud=idx(self.cb_baud_mod, "串口波特率"),
-            parity=idx(self.cb_parity, "串口奇偶校验"),
-            wake=idx(self.cb_wake, "唤醒时间间隔"),
-            delay_ms=delay,
-            fec=bool(self.var_fec.get()),
-            local_addr=self._addr_int(self.var_local, "本机地址"),
-            target_addr=self._addr_int(self.var_target, "目标地址"),
-            packet_len=pkt,
-            complete=bool(self.var_complete.get()),
-            field_strength=bool(self.var_field.get()),
-            carrier_sense=bool(self.var_carrier.get()),
-        )
-        return uc.validate_config(cfg)
-
-    # ------------------------------------------------------------ 串口/应答
-    def _refresh_port_values(self) -> None:
-        try:
-            raw = self.mon.cb_port.cget("values")
-        except Exception:                           # noqa: BLE001
-            raw = ()
-        vals = list(raw) if isinstance(raw, (list, tuple)) else str(raw).split()
-        self.cb_port.configure(values=vals)
-
-    def _refresh_ports(self) -> None:
-        try:
-            self.mon.list_ports()
-        except Exception as exc:                    # noqa: BLE001
-            self._append_info(f"枚举串口失败：{exc}", "ERR")
-        self._refresh_port_values()
-        self._sync_port_state()
-
-    def _sync_port_state(self) -> None:
-        alive = self.mon.worker is not None and self.mon.worker.is_alive()
-        if alive:
-            try:
-                port = self.mon.worker.port
-                baud = self.mon.worker.baud
-            except Exception:                       # noqa: BLE001
-                port, baud = "", ""
-            src = getattr(self.mon, "_serial_source", "")
-            transport = getattr(self.mon, "_serial_transport", "")
-            if transport == "utc_bridge":
-                baud_txt = str(baud) if baud else "?"
-                state = f"已连接 UTC 软件：{port} @ {baud_txt}（经 UTC 窗口桥接收发，不抢 COM 口）"
-                color = "#7C3AED"
-            elif src == "utc":
-                state = f"UTC 配置端口已打开：{port} @ {baud} 8N1 · DTR/RTS 使能"
-                color = "#16A34A"
-            elif src == "replay":
-                state = f"共享端口正在回放：{port}"
-                color = "#2563EB"
-            else:
-                state = f"共享端口已由控制台打开：{port} @ {baud}（UTC读写时会询问切换）"
-                color = "#2563EB"
-            self.btn_open.configure(state="disabled")
-            self.btn_close.configure(state="normal")
-        else:
-            # v1.42：端口未由工作台打开时，如果外部 UTC SET.exe 正开着串口，
-            # 提示可直接点「开始采集」/「打开UTC端口」自动桥接，不抢它的 COM 口。
-            now = time.time()
-            if now - getattr(self, "_bridge_probe_ts", 0.0) >= 1.0:
-                try:
-                    self._bridge_probe_info = ub.find_open_bridge()
-                except Exception:                   # noqa: BLE001
-                    self._bridge_probe_info = None
-                self._bridge_probe_ts = now
-            info = getattr(self, "_bridge_probe_info", None)
-            if info is not None:
-                state = (f"UTC 软件已打开 {info.port} @ {info.baud or '?'}"
-                         "（点「开始采集」或「打开UTC端口」自动桥接）")
-                color = "#D97706"
-            else:
-                state = "端口未打开"
-                color = "#9CA3AF"
-            self.btn_open.configure(state="normal")
-            self.btn_close.configure(state="disabled")
-        if self.var_port_state.get() != state:
-            self.var_port_state.set(state)
-        self.dot.configure(fg=color)
-
-    def feed_serial(self, direction: str, data: bytes) -> None:
-        """从 SerialWorker 线程调用：只入队，不碰 Tk 控件。"""
-        if self._closed:
-            return
-        try:
-            self._q.put((direction, bytes(data)))
-        except Exception:                           # noqa: BLE001
-            pass
-
-    def _append_line(self, text: str, tag: str = "info") -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", text + "\n", tag)
-        try:
-            n = int(self.log_text.index("end-1c").split(".")[0])
-            if n > 1700:
-                self.log_text.delete("1.0", f"{n - 1500}.0")
-        except Exception:                           # noqa: BLE001
-            pass
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
-
-    def _append_info(self, msg: str, tag: str = "info") -> None:
-        stamp = dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        self._append_line(f"[{stamp}] · {msg}", tag)
-
-    def _append_serial(self, direction: str, data: bytes) -> None:
-        if not data:
-            return
-        stamp = dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        limit = 2048
-        body = data[:limit].hex(" ").upper()
-        extra = f" …（共 {len(data)} 字节，完整数据见①页收发窗口/存盘文件）" if len(data) > limit else ""
-        self._append_line(f"[{stamp}] {direction} {len(data)}B  {body}{extra}",
-                          "TX" if direction == "TX" else "RX")
-
-    def _set_status(self, text: str, kind: str = "") -> None:
-        self.var_status.set(text)
-        color = {"ok": "#166534", "err": "#B91C1C"}.get(kind, SUB)
-        try:
-            self.lbl_status.configure(fg=color)
-        except Exception:                           # noqa: BLE001
-            pass
-
-    def clear_log(self) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-
-    def _cancel_pending_ui(self) -> None:
-        if self._read_job:
-            try:
-                self.after_cancel(self._read_job)
-            except Exception:                       # noqa: BLE001
-                pass
-            self._read_job = None
-        self._pending = ""
-        self._pending_until = 0.0
-
-    def _tick(self) -> None:
-        if self._closed:
-            return
-        while True:
-            try:
-                direction, data = self._q.get_nowait()
-            except queue.Empty:
-                break
-            self._append_serial(direction, data)
-            if direction == "RX" and self._pending:
-                try:
-                    recs = self._parser.feed(
-                        data,
-                        write_pending=(self._pending == "write"),
-                        read_pending=(self._pending == "read"))
-                except Exception as exc:            # noqa: BLE001
-                    self._append_info(f"应答解析异常：{exc}", "ERR")
-                    recs = []
-                for rec in recs:
-                    self._on_response(rec)
-        self._sync_port_state()
-        if self._pending and time.time() >= self._pending_until:
-            act, self._pending = self._pending, ""
-            self._pending_until = 0.0
-            self._parser.reset()
-            msg = ("读取超时：2.5 秒内未收到 UTC 读配置应答（检查配置模式 SET_A/SET_B=高、"
-                   "9600 8N1、DTR/RTS、模块是否连接）") if act == "read" else \
-                  "写入超时：2.5 秒内未收到 UTC 应答（检查配置模式、串口接线）"
-            self._set_status(msg, "err")
-            self._append_info(msg, "ERR")
-            try:
-                self.app.log_event("WARNING", "utc", f"utc.{act}_timeout", msg,
-                                   {"port": self.mon.var_port.get()})
-            except Exception:                       # noqa: BLE001
-                pass
-        self._poll_job = self.after(100, self._tick)
-
-    def _append_log_response(self, rec: dict) -> None:
-        """已由 _on_response 处理，保留占位以便未来扩展。"""
-        return
-
-    def _on_response(self, rec: dict) -> None:
-        kind = rec.get("kind")
-        if kind == "config":
-            if self._pending not in ("read", "write"):
-                return
-            prev_pending = self._pending
-            self._pending = ""
-            self._pending_until = 0.0
-            base = uc.UtcConfig(**uc.config_to_dict(self._cfg))
-            try:
-                cfg = uc.compose_cfg_from_response(rec, base)
-                cfg.model = self.var_model.get().strip() or base.model
-                cfg = uc.validate_config(cfg)
-            except ValueError as exc:
-                self._set_status(f"应答解析失败：{exc}", "err")
-                self._append_info(f"应答解析失败：{exc}", "ERR")
-                try:
-                    self.app.log_event("ERROR", "utc", "utc.parse_failed", str(exc),
-                                       rec.get("raw", b"").hex(" ").upper())
-                except Exception:                   # noqa: BLE001
-                    pass
-                return
-            self._set_cfg(cfg)
-            self.var_version.set(str(rec.get("version", "—")))
-            try:
-                uc.save_config_file(self._cfg_path, cfg)
-            except Exception:                       # noqa: BLE001
-                pass
-            msg = (f"读取配置成功：版本 {rec.get('version', '—')} · {cfg.freq_mhz:g} MHz · "
-                   f"{uc.AIR_RATES[cfg.air_rate]} · {uc.POWERS[cfg.power]} · 模块串口 "
-                   f"{uc.BAUDS[cfg.baud]} · 本机 {cfg.local_addr:02X}/目标 {cfg.target_addr:02X}")
-            self._set_status(msg, "ok")
-            self._append_info(msg)
-            if prev_pending == "write":
-                self._append_info("写入期间收到完整配置帧，按写入成功处理")
-            try:
-                self.app.log_event("INFO", "utc",
-                                   "utc.write_ok" if prev_pending == "write" else "utc.read_ok",
-                                   "UTC 配置写入成功" if prev_pending == "write" else "UTC 配置读取成功",
-                                   json.dumps(uc.config_to_dict(cfg), ensure_ascii=False),
-                                   port=self.mon.var_port.get(), version=rec.get("version"))
-            except Exception:                       # noqa: BLE001
-                pass
-            return
-        if kind == "write_ack":
-            if self._pending != "write":
-                return
-            prev_pending = self._pending
-            self._pending = ""
-            self._pending_until = 0.0
-            if prev_pending == "read":
-                msg = "收到 UTC 的 $ 应答，但数据不足 26 字节，未解析到配置"
-                self._set_status(msg, "err")
-                self._append_info(msg, "ERR")
-                try:
-                    self.app.log_event("WARNING", "utc", "utc.read_incomplete", msg,
-                                       rec.get("raw", b"").hex(" ").upper())
-                except Exception:                   # noqa: BLE001
-                    pass
-                return
-            try:
-                uc.save_config_file(self._cfg_path, self._cfg)
-            except Exception:                       # noqa: BLE001
-                pass
-            msg = "写入配置成功：UTC 模块已应答（$）"
-            self._set_status(msg, "ok")
-            self._append_info(msg)
-            try:
-                self.app.log_event("INFO", "utc", "utc.write_ok", "UTC 配置写入成功",
-                                   rec.get("raw", b"").hex(" ").upper(),
-                                   port=self.mon.var_port.get())
-            except Exception:                       # noqa: BLE001
-                pass
-
-    def _ensure_config_port(self) -> bool:
-        mon = self.mon
-        if mon.worker is not None and mon.worker.is_alive():
-            if getattr(mon, "_serial_source", "") == "utc":
-                return True
-            transport = getattr(mon, "_serial_transport", "")
-            if transport == "utc_bridge":
-                tip = ("当前串口由 UTC 软件以「串口调试工具」打开（已自动桥接）。\n\n"
-                       "读写 UTC 配置需要模块处于配置模式且使用 9600 8N1（DTR/RTS 由 UTC 软件控制）；"
-                       "如 UTC 软件里是 38400/其他波特率，请先切到 9600 并重新打开，再试。\n"
-                       "是否让工作台直接接管 COM 口（9600 8N1 + DTR/RTS）？")
-            else:
-                tip = "当前串口正在被控制台使用。\n\nUTC 配置读写需要：9600 8N1，DTR/RTS 使能。\n"
-            if not messagebox.askyesno(
-                    "切换为 UTC 配置端口",
-                    tip + "是否停止当前串口并切换为 UTC 配置端口？", parent=self):
-                self._set_status("已取消切换串口")
-                return False
-            return self.open_port(interactive=True)
-        return self.open_port(interactive=True)
-
-    def open_port(self, interactive: bool = True) -> bool:
-        port = self.mon.var_port.get().strip()
-        if not port:
-            if interactive:
-                messagebox.showwarning("没选串口", "先在下拉框里选一个 COM 口（没有就点「刷新」）。", parent=self)
-            return False
-        ok = self.mon.open_serial_utc(port, dtr=uc.UTC_CONFIG_DTR, rts=uc.UTC_CONFIG_RTS)
-        if ok:
-            self._cancel_pending_ui()
-            self._parser.reset()
-            if getattr(self.mon, "_serial_transport", "") == "utc_bridge":
-                baud = getattr(self.mon.worker, "baud", "?")
-                msg = (f"已连接 UTC 软件：{port} @ {baud}（由 UTC 软件打开串口，工作台桥接收发；"
-                       "配置读写请确保 UTC 软件串口为 9600）")
-            else:
-                msg = f"已打开 UTC 配置端口：{port} @ 9600 8N1，DTR/RTS 使能"
-            self._set_status(msg)
-            self._append_info(msg)
-            try:
-                self.app.log_event("INFO", "utc", "utc.port_open", msg, port=port)
-            except Exception:                       # noqa: BLE001
-                pass
-        self._sync_port_state()
-        return ok
-
-    def close_port(self) -> None:
-        self._cancel_pending_ui()
-        if self.mon.worker is not None:
-            self.mon.stop_worker()
-        self._set_status("端口已关闭")
-        self._append_info("已关闭端口")
-        self._sync_port_state()
-
-    def on_serial_closed(self) -> None:
-        if self._closed:
-            return
-        self._cancel_pending_ui()
-        self._parser.reset()
-        self._sync_port_state()
-
-    def on_shown(self) -> None:
-        self._refresh_port_values()
-        self._sync_port_state()
-
-    def read_config(self) -> None:
-        if not self._ensure_config_port():
-            return
-        self._cancel_pending_ui()
-        self._parser.reset()
-        self._pending = "read"
-        self._pending_until = time.time() + 2.5
-        self._set_status("正在读取 UTC 模块配置…")
-        try:
-            self.app.log_event("INFO", "utc", "utc.read_start", "开始读取 UTC 配置",
-                               {"port": self.mon.var_port.get()})
-        except Exception:                           # noqa: BLE001
-            pass
-        if not self.mon.send_raw(uc.READ_FRAME1, source="UTC读配置-第1帧"):
-            self._pending = ""
-            self._set_status("发送失败：串口未打开", "err")
-            return
-        self._read_job = self.after(uc.READ_GAP_MS, self._read_frame2)
-
-    def _read_frame2(self) -> None:
-        self._read_job = None
-        if self._closed or self._pending != "read":
-            return
-        if not (self.mon.worker is not None and self.mon.worker.is_alive()):
-            self._pending = ""
-            self._set_status("读取失败：串口已关闭", "err")
-            return
-        if not self.mon.send_raw(uc.READ_FRAME2, source="UTC读配置-第2帧"):
-            self._pending = ""
-            self._set_status("发送失败：串口未打开", "err")
-            return
-
-    def write_config(self) -> None:
-        try:
-            cfg = self._collect_cfg()
-            frame = uc.build_write_frame(cfg)
-        except ValueError as exc:
-            messagebox.showwarning("参数有误", str(exc), parent=self)
-            self._set_status(f"参数有误：{exc}", "err")
-            return
-        if not self._ensure_config_port():
-            return
-        self._cancel_pending_ui()
-        self._parser.reset()
-        self._pending = "write"
-        self._pending_until = time.time() + 2.5
-        self._cfg = cfg
-        self._set_status("正在写入 UTC 模块配置…")
-        try:
-            self.app.log_event("INFO", "utc", "utc.write_start", "开始写入 UTC 配置",
-                               frame.hex(" ").upper(), port=self.mon.var_port.get())
-        except Exception:                           # noqa: BLE001
-            pass
-        if not self.mon.send_raw(frame, source="UTC写配置"):
-            self._pending = ""
-            self._set_status("发送失败：串口未打开", "err")
-            return
-        self._append_info(f"已发送写配置帧（{len(frame)} 字节），等待 UTC 模块应答…")
-
-    def send_raw_click(self) -> None:
-        text = self.var_raw.get().strip()
-        if not text:
-            return
-        try:
-            data = dk.parse_hex(text)
-        except Exception as exc:                    # noqa: BLE001
-            messagebox.showwarning("HEX 无效", str(exc), parent=self)
-            return
-        if not data:
-            return
-        if not (self.mon.worker is not None and self.mon.worker.is_alive()):
-            messagebox.showinfo(
-                "串口未打开",
-                "先在①实时监测页打开端口，或点本页「打开UTC端口」。\n"
-                "提示：①页打开的是采集参数（如 38400），UTC 配置读写会自动使用 9600 8N1 + DTR/RTS。",
-                parent=self)
-            return
-        if self.mon.send_raw(data, source="UTC原始指令"):
-            self.var_raw.set("")
-            self._set_status(f"已发送 {len(data)} 字节（原始 HEX）")
-
-    def destroy(self) -> None:
-        self._closed = True
-        for job in (self._poll_job, self._read_job):
-            if job:
-                try:
-                    self.after_cancel(job)
-                except Exception:                   # noqa: BLE001
-                    pass
-        self._poll_job = None
-        self._read_job = None
-        super().destroy()
-
-
 def _selftest() -> int:
     """打包后自检：确认串口/Excel/数据库这些运行时依赖都进包了。
 
@@ -7745,60 +7059,69 @@ class LogTab(ttk.Frame):
         self._reload_job = None
         self._all_events: list[dict] = []
         self._last_sig = ""
-
+        self._cleaned = False
+        self._tick_job = None
+        self._reload_job = None
+        # v1.45：事件日志嵌入设置窗口，工具栏分两行，适配较窄的设置页
         top = tk.Frame(self, bg=CARD)
-        top.pack(fill="x", padx=10, pady=(10, 6))
-        tk.Label(top, text="日期", bg=CARD, fg=SUB, font=UI).pack(side="left")
+        top.pack(fill="x", padx=10, pady=(8, 4))
+
+        row1 = tk.Frame(top, bg=CARD)
+        row1.pack(fill="x", pady=(0, 4))
+        tk.Label(row1, text="日期", bg=CARD, fg=SUB, font=UI).pack(side="left")
         self.var_day = tk.StringVar(value="今天（实时）")
-        self.cb_day = ttk.Combobox(top, textvariable=self.var_day, state="readonly", width=18)
-        self.cb_day.pack(side="left", padx=(4, 10))
+        self.cb_day = ttk.Combobox(row1, textvariable=self.var_day, state="readonly", width=17)
+        self.cb_day.pack(side="left", padx=(4, 8))
         self.cb_day.bind("<<ComboboxSelected>>", lambda _e: self._on_day_changed())
         self._day_path = None
         self._day_map: dict[str, Path] = {}
         self._refresh_days()
-        tk.Label(top, text="级别", bg=CARD, fg=SUB, font=UI).pack(side="left")
+        tk.Label(row1, text="级别", bg=CARD, fg=SUB, font=UI).pack(side="left")
         self.var_level = tk.StringVar(value="全部 (DEBUG+)")
-        cb = ttk.Combobox(top, textvariable=self.var_level, state="readonly", width=14,
+        cb = ttk.Combobox(row1, textvariable=self.var_level, state="readonly", width=13,
                           values=[x[0] for x in self.LEVEL_OPTIONS])
-        cb.pack(side="left", padx=(4, 10))
+        cb.pack(side="left", padx=(4, 8))
         cb.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
-        tk.Label(top, text="类别", bg=CARD, fg=SUB, font=UI).pack(side="left")
+        tk.Label(row1, text="类别", bg=CARD, fg=SUB, font=UI).pack(side="left")
         self.var_cat = tk.StringVar(value="全部")
-        self.cb_cat = ttk.Combobox(top, textvariable=self.var_cat, state="readonly", width=10,
+        self.cb_cat = ttk.Combobox(row1, textvariable=self.var_cat, state="readonly", width=9,
                                    values=["全部", "app", "serial", "reply", "frame",
                                            "parse", "compare", "db", "ai", "log"])
-        self.cb_cat.pack(side="left", padx=(4, 10))
+        self.cb_cat.pack(side="left", padx=(4, 8))
         self.cb_cat.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
-        tk.Label(top, text="搜索", bg=CARD, fg=SUB, font=UI).pack(side="left")
+        tk.Label(row1, text="搜索", bg=CARD, fg=SUB, font=UI).pack(side="left")
         self.var_search = tk.StringVar(value="")
-        ent = tk.Entry(top, textvariable=self.var_search, width=18, font=UI,
+        ent = tk.Entry(row1, textvariable=self.var_search, width=16, font=UI,
                        relief="flat", bg="#F2F6FB")
-        ent.pack(side="left", padx=(4, 10), ipady=2)
+        ent.pack(side="left", padx=(4, 8), ipady=2)
         ent.bind("<Return>", lambda _e: self.refresh())
         self.var_search.trace_add("write", lambda *_: self._schedule_reload())
-        ttk.Button(top, text="刷新", command=self.refresh).pack(side="left")
-        ttk.Button(top, text="导入旧日志…", command=self.import_logs).pack(side="left", padx=(6, 0))
-        ttk.Button(top, text="复制当前列表", command=self.copy_filtered).pack(side="left", padx=6)
-        ttk.Button(top, text="复制诊断摘要（发 AI）", command=self.copy_for_ai).pack(side="left")
-        ttk.Button(top, text="导出事件包…", command=self.export_bundle).pack(side="left", padx=6)
-        ttk.Button(top, text="打开日志目录", command=self.open_log_dir).pack(side="left")
+        ttk.Button(row1, text="刷新", command=self.refresh).pack(side="left")
+
+        row2 = tk.Frame(top, bg=CARD)
+        row2.pack(fill="x")
+        ttk.Button(row2, text="导入旧日志…", command=self.import_logs).pack(side="left")
+        ttk.Button(row2, text="复制当前列表", command=self.copy_filtered).pack(side="left", padx=(6, 0))
+        ttk.Button(row2, text="复制诊断摘要（发 AI）", command=self.copy_for_ai).pack(side="left", padx=(6, 0))
+        ttk.Button(row2, text="导出事件包…", command=self.export_bundle).pack(side="left", padx=(6, 0))
+        ttk.Button(row2, text="打开日志目录", command=self.open_log_dir).pack(side="left", padx=(6, 0))
 
         info = tk.Frame(self, bg=BG)
         info.pack(fill="x", padx=12, pady=(0, 4))
         self.var_stat = tk.StringVar(value="")
         tk.Label(info, textvariable=self.var_stat, bg=BG, fg=SUB,
-                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+                 font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x")
         self.var_path = tk.StringVar(value=f"日志目录：{EVENT_LOG.log_dir}")
         tk.Label(info, textvariable=self.var_path, bg=BG, fg=SUB,
-                 font=("Microsoft YaHei UI", 8)).pack(side="right")
+                 font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x")
 
         panes = ttk.Panedwindow(self, orient="horizontal")
-        panes.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        panes.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         left = tk.Frame(panes, bg=CARD)
         cols = ("time", "level", "category", "event", "message")
         heads = ("时间", "级别", "类别", "事件", "说明")
-        widths = (170, 78, 72, 170, 430)
-        self.tree = ttk.Treeview(left, columns=cols, show="headings", height=22)
+        widths = (135, 58, 58, 120, 220)
+        self.tree = ttk.Treeview(left, columns=cols, show="headings", height=20)
         for c, h, w in zip(cols, heads, widths):
             self.tree.heading(c, text=h)
             self.tree.column(c, width=w, anchor="w" if c in ("time", "message") else "center",
@@ -7806,14 +7129,16 @@ class LogTab(ttk.Frame):
         for lvl, (fg_bg, fg_col) in self.LEVEL_TAGS.items():
             self.tree.tag_configure(lvl, background=fg_bg, foreground=fg_col)
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
+        hsb = ttk.Scrollbar(left, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=sb.set, xscrollcommand=hsb.set)
+        hsb.pack(side="bottom", fill="x")
         sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         panes.add(left, weight=3)
 
         right = tk.Frame(panes, bg=CARD)
-        self.detail = tk.Text(right, width=52, wrap="word", bg=CARD, relief="flat",
+        self.detail = tk.Text(right, width=40, wrap="word", bg=CARD, relief="flat",
                               font=("Consolas", 9), padx=8, pady=8, state="disabled")
         self.detail.pack(fill="both", expand=True)
         panes.add(right, weight=2)
@@ -7821,13 +7146,11 @@ class LogTab(ttk.Frame):
         bottom = tk.Frame(self, bg=CARD)
         bottom.pack(fill="x", padx=10, pady=(0, 8))
         ttk.Button(bottom, text="复制选中记录", command=self.copy_selected).pack(side="left")
-        tk.Label(bottom, text="日志按天写入 事件日志\\events_YYYYMMDD.jsonl；「日期」可回看历史/导入日志；"
-                              "「导入旧日志…」支持旧版 收发_*.log / events_*.jsonl / 事件包 *.zip；"
-                              "「导出事件包」含事件 + 现场状态 + 原始日志。",
+        tk.Label(bottom, text="日志按天写入 事件日志\\events_YYYYMMDD.jsonl；支持回看历史、导入旧日志与导出事件包。",
                  bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=10)
 
         EVENT_LOG.subscribe(self._on_event)
-        self.after(800, self._tick)
+        self._tick_job = self.after(800, self._tick)
         self.refresh()
 
     # ---------------------------------------------------------------- 线程安全刷新
@@ -7839,6 +7162,8 @@ class LogTab(ttk.Frame):
             pass
 
     def _tick(self) -> None:
+        if self._cleaned:
+            return
         got = 0
         try:
             while True:
@@ -7850,7 +7175,25 @@ class LogTab(ttk.Frame):
             self._dirty = True
         if self._dirty and self.winfo_ismapped():
             self.refresh()
-        self.after(1500, self._tick)
+        self._tick_job = self.after(1500, self._tick)
+
+    def cleanup(self) -> None:
+        """设置窗口关闭时注销订阅与 after 定时器，避免 Tk 回调报错。"""
+        if self._cleaned:
+            return
+        self._cleaned = True
+        for attr in ("_tick_job", "_reload_job"):
+            job = getattr(self, attr, None)
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:                      # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
+        try:
+            EVENT_LOG.unsubscribe(self._on_event)
+        except Exception:                              # noqa: BLE001
+            pass
 
     def _schedule_reload(self) -> None:
         if self._reload_job:
@@ -7910,6 +7253,8 @@ class LogTab(ttk.Frame):
         return "DEBUG"
 
     def refresh(self) -> None:
+        if self._cleaned:
+            return
         self._reload_job = None
         self._dirty = False
         min_level = self._min_level()
@@ -7975,7 +7320,7 @@ class LogTab(ttk.Frame):
     def copy_filtered(self) -> None:
         events = self._filtered()
         if not events:
-            messagebox.showinfo("事件日志", "当前筛选条件下没有事件可复制。")
+            messagebox.showinfo("事件日志", "当前筛选条件下没有事件可复制。", parent=self.winfo_toplevel())
             return
         text = EVENT_LOG.to_text(events)
         self._copy(text)
@@ -7984,7 +7329,7 @@ class LogTab(ttk.Frame):
     def copy_selected(self) -> None:
         sel = self.tree.selection()
         if not sel:
-            messagebox.showinfo("事件日志", "先在列表里选一行。")
+            messagebox.showinfo("事件日志", "先在列表里选一行。", parent=self.winfo_toplevel())
             return
         rec = self._records.get(sel[0])
         if not rec:
@@ -8027,7 +7372,7 @@ class LogTab(ttk.Frame):
         default = f"事件包_{dt.datetime.now():%Y%m%d_%H%M%S}.zip"
         path = filedialog.asksaveasfilename(
             title="导出事件包", defaultextension=".zip", initialfile=default,
-            filetypes=[("事件包", "*.zip")])
+            filetypes=[("事件包", "*.zip")], parent=self.winfo_toplevel())
         if not path:
             return
         try:
@@ -8038,7 +7383,7 @@ class LogTab(ttk.Frame):
         except Exception as exc:                        # noqa: BLE001
             self.app.log_event("ERROR", "log", "log.bundle_failed",
                                f"导出事件包失败：{exc}", traceback.format_exc())
-            messagebox.showerror("导出失败", str(exc))
+            messagebox.showerror("导出失败", str(exc), parent=self.winfo_toplevel())
             return
         self.app.log_event("INFO", "log", "log.bundle_exported",
                            f"已导出事件包：{out}", {"path": str(out),
@@ -8046,7 +7391,8 @@ class LogTab(ttk.Frame):
         self.app.say(f"事件包已保存：{out}")
         messagebox.showinfo("导出成功", f"事件包已保存：\n{out}\n\n"
                                        "里面包含 events.jsonl / events_readable.txt / "
-                                       "context.json / system.json / raw_tail.log，可直接发给 AI。")
+                                       "context.json / system.json / raw_tail.log，可直接发给 AI。",
+                            parent=self.winfo_toplevel())
 
     def import_logs(self) -> None:
         """v1.39：导入之前日志（旧版 收发_*.log / events_*.jsonl / 事件包 *.zip）。"""
@@ -8062,7 +7408,7 @@ class LogTab(ttk.Frame):
                        ("旧版收发日志 (*.log)", "*.log"),
                        ("事件日志 (*.jsonl)", "*.jsonl"),
                        ("事件包 (*.zip)", "*.zip"),
-                       ("所有文件", "*.*")])
+                       ("所有文件", "*.*")], parent=self.winfo_toplevel())
         if not paths:
             return
         self.app.say(f"正在导入 {len(paths)} 个日志文件…")
@@ -8073,7 +7419,7 @@ class LogTab(ttk.Frame):
         except Exception as exc:                        # noqa: BLE001
             self.app.log_event("ERROR", "log", "log.import_failed",
                                f"导入旧日志失败：{exc}", traceback.format_exc())
-            messagebox.showerror("导入失败", str(exc))
+            messagebox.showerror("导入失败", str(exc), parent=self.winfo_toplevel())
             return
         finally:
             self.configure(cursor="")
@@ -8106,7 +7452,7 @@ class LogTab(ttk.Frame):
             lines.append("以下文件读取失败：")
             for err in res["errors"][:5]:
                 lines.append(f"  {Path(err['file']).name}：{err['error']}")
-        messagebox.showinfo("导入日志", "\n".join(lines))
+        messagebox.showinfo("导入日志", "\n".join(lines), parent=self.winfo_toplevel())
 
     def open_log_dir(self) -> None:
         try:
@@ -8116,7 +7462,7 @@ class LogTab(ttk.Frame):
             else:
                 os.system(f'xdg-open "{EVENT_LOG.log_dir}"')
         except Exception as exc:                         # noqa: BLE001
-            messagebox.showerror("打开失败", str(exc))
+            messagebox.showerror("打开失败", str(exc), parent=self.winfo_toplevel())
 
     def _copy(self, text: str) -> None:
         try:
@@ -8153,7 +7499,7 @@ def main() -> int:
     if args.files:
         first = Path(args.files[0])
         app.after(400, lambda: app.tab_parse.open_path(first))
-        app.after(500, lambda: app.select_tab(1))
+        app.after(500, lambda: app.select_analysis_tab(0))
     app.mainloop()
     return 0
 

@@ -98,7 +98,7 @@ try:
     board_names = [app.tab_db.tree.item(i, "values")[0] for i in rows]
     assert board_names == ["（全部）", "06000000000001"], board_names
     assert tuple(app.project_tree.selection()) == (f"kind:{new_pid}:6",)
-    assert app.nb.index(app.nb.select()) == 3
+    assert app.nb.index(app.nb.select()) == 2
     vals = app.tab_db.tree.item(rows[1], "values")
     # 选中（全部）后预览表应已加载该类型数据
     app.tab_db.select_board("06000000000001")
