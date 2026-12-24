@@ -139,6 +139,8 @@ try:
         pump(app, 1.0, until=lambda: bool(mon.rec and mon.rec.replies))
         assert mon.rec is not None and len(mon.rec.replies) == 1, mon.rec.replies if mon.rec else None
         assert mon.rec.replies[0].get("cmd") == 0x11
+        # 收发窗口由 UTC 页的 100ms 队列定时器异步刷新，等它刷出 RX 再断言
+        pump(app, 0.6, until=lambda: "RX" in tab.log_text.get("1.0", "end"))
         assert "RX" in tab.log_text.get("1.0", "end")
 
         # 在控制台已桥接时读配置：确认切换对话框（stub=True）后切到 UTC 源并解析应答

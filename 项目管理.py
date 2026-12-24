@@ -205,6 +205,23 @@ class ProjectStore:
         self.save()
         return rec
 
+    def rename(self, pid: str, name: str) -> dict:
+        """只改项目显示名称，不改目录、数据库路径与项目 id。"""
+        rec = self.get(pid)
+        if rec is None:
+            raise ValueError(f"项目不存在：{pid}")
+        raw = str(name or "").strip()
+        if not raw:
+            raise ValueError("项目名称不能为空")
+        if len(raw) > 60:
+            raise ValueError("项目名称最长 60 个字符")
+        if any(p["id"] != pid and p["name"].strip().lower() == raw.lower()
+               for p in self.projects):
+            raise ValueError(f"项目「{raw}」已存在")
+        rec["name"] = raw
+        self.save()
+        return rec
+
     def remove(self, pid: str) -> dict:
         """只从列表移除记录，不删除项目目录与数据（防误删）。"""
         if pid == DEFAULT_ID:

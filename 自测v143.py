@@ -51,7 +51,7 @@ try:
     # 1) 新库主键包含 seq
     p1 = tmp / "new.db"
     c = db.connect(p1)
-    info = c.execute("PRAGMA table_info(sample)").fetchall()
+    info = c.execute("PRAGMA table_info(sample_0C)").fetchall()
     pk = [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
     check("sample PK is board_id+ts+seq", pk == ["board_id", "ts", "seq"], pk)
     c.close()
@@ -74,13 +74,16 @@ try:
             })
     rec.close()
     c = db.connect(live_db)
-    rows = c.execute("SELECT ts, seq, note FROM sample ORDER BY ts, seq").fetchall()
+    rows = c.execute("SELECT ts, seq, note FROM sample_0C ORDER BY ts, seq").fetchall()
     check("Recorder keeps all 6 samples with same ts", len(rows) == 6, len(rows))
     check("seq allocated 0,1,2 per timestamp",
           [(r["ts"], r["seq"]) for r in rows] ==
           [(ts1, 0), (ts1, 1), (ts1, 2), (ts2, 0), (ts2, 1), (ts2, 2)],
           [(r["ts"], r["seq"]) for r in rows])
-    check("notes preserved distinct", rows[1]["note"] != rows[2]["note"])
+    n_distinct = c.execute(
+        "SELECT COUNT(DISTINCT CAST(pitch_deg AS TEXT) || '/' || CAST(yaw_deg AS TEXT)) "
+        "FROM sample_0C WHERE ts=?", (ts1,)).fetchone()[0]
+    check("values preserved distinct", n_distinct == 3, n_distinct)
     q = db.query(c, board=BOARD)
     check("query returns 6 rows in seq order", len(q) == 6, len(q))
     c.close()
@@ -91,11 +94,11 @@ try:
     args = dict(src="CSV", fulls={BOARD: BOARD}, modules={BOARD: MODULE})
     r1 = db.upsert_rows(c, {BOARD: sample_payload(ts1)}, **args)
     r2 = db.upsert_rows(c, {BOARD: sample_payload(ts1)}, **args)
-    n = c.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+    n = c.execute("SELECT COUNT(*) FROM sample_0C").fetchone()[0]
     check("same import twice dedupes", r1["new"] == 3 and r2["new"] == 0 and n == 3,
           (r1, r2, n))
     r3 = db.upsert_rows(c, {BOARD: sample_payload(ts1)}, keep_duplicates=True, **args)
-    n = c.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+    n = c.execute("SELECT COUNT(*) FROM sample_0C").fetchone()[0]
     check("live append after import adds seq 3,4,5", r3["new"] == 3 and n == 6, (r3, n))
     c.close()
 
@@ -120,16 +123,16 @@ try:
     oc.commit()
     oc.close()
     c = db.connect(oldp)
-    info = c.execute("PRAGMA table_info(sample)").fetchall()
+    info = c.execute("PRAGMA table_info(sample_0C)").fetchall()
     pk = [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
-    got = c.execute("SELECT ts, seq, note FROM sample ORDER BY ts").fetchall()
+    got = c.execute("SELECT ts, seq, note FROM sample_0C ORDER BY ts").fetchall()
     check("old DB migrated to new PK", pk == ["board_id", "ts", "seq"], pk)
     check("old 2 rows kept with seq=0",
           len(got) == 2 and [r["seq"] for r in got] == [0, 0]
           and got[0]["note"] == '{"a":1}', [dict(r) for r in got])
     r = db.upsert_rows(c, {BOARD: sample_payload(ts1)}, keep_duplicates=True,
                        src="串口实时", fulls={BOARD: BOARD}, modules={BOARD: MODULE})
-    n = c.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+    n = c.execute("SELECT COUNT(*) FROM sample_0C").fetchone()[0]
     check("old DB accepts duplicate timestamp after migration", r["new"] == 3 and n == 5, (r, n))
     check("no leftover migration table",
           c.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='_sample_old_v43'").fetchone()[0] == 0)
@@ -143,7 +146,7 @@ try:
     db.upsert_rows(c, {"B": sample_payload(ts1)}, keep_duplicates=True,
                    fulls={"B": BOARD}, modules={"B": MODULE})
     m = db.merge_boards(c, ["B"], "A")
-    n = c.execute("SELECT COUNT(*) FROM sample s JOIN board b ON b.id=s.board_id WHERE b.board_no='A'").fetchone()[0]
+    n = c.execute("SELECT COUNT(*) FROM sample_0C s JOIN board b ON b.id=s.board_id WHERE b.board_no='A'").fetchone()[0]
     check("merge keeps seq 0,1,2 not 1 per ts", n == 3, (m, n))
     c.close()
 
@@ -158,7 +161,7 @@ try:
     p6b = tmp / "pack_import.db"
     cb = db.connect(p6b)
     r = db.import_package(cb, zp)
-    n = cb.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+    n = cb.execute("SELECT COUNT(*) FROM sample_0C").fetchone()[0]
     check("package roundtrip keeps 3 same-ts rows", r["new"] == 3 and n == 3, (r, n))
     cb.close()
 
@@ -186,7 +189,7 @@ try:
     p7 = tmp / "oldpkg_target.db"
     c7 = db.connect(p7)
     r = db.import_package(c7, oldzip)
-    rows = c7.execute("SELECT ts, seq, note FROM sample").fetchall()
+    rows = c7.execute("SELECT ts, seq, note FROM sample_0C").fetchall()
     check("old package (no seq) imports as seq=0",
           r["new"] == 1 and len(rows) == 1 and rows[0]["seq"] == 0, (r, [dict(x) for x in rows]))
     c7.close()

@@ -445,7 +445,7 @@ class Recorder:
             import 振弦数据库 as db
             batch, self._db_buf = self._db_buf, []
             replies, self._reply_buf = self._reply_buf, []
-            per_board: dict[str, list[tuple]] = {}
+            per_board: dict[str, list[dict]] = {}
             fulls: dict[str, str] = {}
             modules: dict[str, str] = {}
             for rec in batch:
@@ -460,21 +460,25 @@ class Recorder:
                 if rec.get("mod"):
                     modules[key] = rec["mod"]
                 vals = rec.get("values") or {}
-                strain_like = any(v is not None for v in (rec.get("f") or []))
-                note = ""
-                if vals and not strain_like:
-                    clean = {k: v for k, v in vals.items() if v is not None}
-                    note = json.dumps(clean, ensure_ascii=False)[:500]
-                per_board.setdefault(key, []).append((
-                    db._stamp(ts),
-                    *[None if v is None else float(v) for v in rec["f"]],
-                    *[None if v is None else float(v) for v in rec["t"]],
-                    note))
+                fields = {k: v for k, v in vals.items() if v is not None}
+                # 兼容只有 f/t 数组、没有 values 标签的旧解码路径
+                if not any(k.startswith("频率CH") for k in fields):
+                    for k in range(4):
+                        fv = (rec.get("f") or [None] * 4)[k]
+                        tv = (rec.get("t") or [None] * 4)[k]
+                        if fv is not None:
+                            fields[f"频率CH{k + 1}"] = fv
+                        if tv is not None:
+                            fields[f"温度CH{k + 1}(℃)"] = tv
+                per_board.setdefault(key, []).append({
+                    "ts": db._stamp(ts), "fields": fields,
+                    "note": rec.get("note") or "",
+                })
             try:
                 if batch:
-                    r = db.upsert_rows(self._db_conn(), per_board, src="串口实时",
-                                       fulls=fulls, modules=modules,
-                                       keep_duplicates=True)
+                    r = db.upsert_records(self._db_conn(), per_board, src="串口实时",
+                                          fulls=fulls, modules=modules,
+                                          keep_duplicates=True)
                     self.db_written += r["new"]
                 if replies:
                     conn = self._db_conn()

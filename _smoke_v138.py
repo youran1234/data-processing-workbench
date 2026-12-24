@@ -26,9 +26,9 @@ conn.execute("INSERT INTO board(board_no, board_type, module, first_ts, last_ts,
 bid = conn.execute("SELECT id FROM board").fetchone()[0]
 for i, ts in enumerate(("2026-12-17 08:01:00.000", "2026-12-17 08:02:00.000",
                         "2026-12-17 08:03:00.000", "2026-12-17 08:04:00.000")):
-    conn.execute("INSERT INTO sample(board_id, ts, f1, f2, f3, f4, t1, t2, t3, t4)"
-                 " VALUES (?,?,?,?,?,?,?,?,?,?)",
-                 (bid, ts, 1000 + i, 1010 + i, None, None, 20.5 + i, None, None, None))
+    conn.execute("INSERT INTO sample_04(board_id, ts, freq_ch1, freq_ch2, temp_ch1)"
+                 " VALUES (?,?,?,?,?)",
+                 (bid, ts, 1000 + i, 1010 + i, 20.5 + i))
 conn.execute("INSERT INTO reply(recv_ts, board_no, type_code, cmd, cmd_name, raw_hex)"
              " VALUES ('2026-12-17 08:05:00.000','041234',4,17,'读版本',"
              "'53 54 41 52 54 00 19 02 04 D9 17 04 00 00 00 01 23 11 56 31 2E 30 00 0B 00 00 03')")
@@ -52,7 +52,7 @@ class FakeApp:
 class FakeTab:
     db_path = tmp / "t.db"
     app = FakeApp()
-    _type_labels = {"全部类型": 0, "04 应力应变": 4}
+    _type_labels = {"全部类型": -1, "04 应力应变": 4}
 
     def _selected(self):
         return "041234"

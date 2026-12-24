@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.43 · 2026-12-24"
+APP_VERSION = "v1.44 · 2026-12-24"
 
 import pandas as pd  # noqa: E402
 
@@ -148,6 +148,7 @@ class App(tk.Tk):
         self.var_foot_dir = tk.StringVar(value="")
         self.var_project = tk.StringVar(value="")
         self._set_project_globals(self.project_store.active_project())
+        self._expanded_projects: set[str] = set()
 
         style = ttk.Style(self)
         try:
@@ -162,6 +163,19 @@ class App(tk.Tk):
         style.configure("TLabel", background=BG, foreground=INK)
         style.configure("Sub.TLabel", background=BG, foreground=SUB)
         style.configure("TButton", padding=(10, 5))
+        style.configure("Project.Treeview", background=CARD, fieldbackground=CARD,
+                        foreground=INK, font=("Microsoft YaHei UI", 9), rowheight=26,
+                        borderwidth=0)
+        style.map("Project.Treeview", background=[("selected", "#1F4E78")],
+                  foreground=[("selected", "white")])
+        try:
+            style.layout("Project.Treeview.Item", [
+                ("Treeitem.padding", {"sticky": "nswe", "children": [
+                    ("Treeitem.image", {"side": "left", "sticky": ""}),
+                    ("Treeitem.focus", {"side": "left", "sticky": "", "children": [
+                        ("Treeitem.text", {"side": "left", "sticky": ""})]})]})])
+        except tk.TclError:
+            pass
 
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", padx=14, pady=(8, 0))
@@ -224,56 +238,196 @@ class App(tk.Tk):
             self.var_project.set(f"{PROJECT_NAME}\n{PROJECT_DIR}")
 
     def _build_project_sidebar(self, parent: tk.Misc) -> None:
-        side = tk.Frame(parent, bg=BG, width=172)
+        side = tk.Frame(parent, bg=BG, width=205)
         side.pack(side="left", fill="y", padx=(0, 8))
         side.pack_propagate(False)
         tk.Label(side, text="项目", bg=BG, fg=INK,
                  font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(2, 2))
         box = tk.Frame(side, bg=CARD, highlightbackground=GRID, highlightthickness=1)
         box.pack(fill="both", expand=True)
-        self.lb_projects = tk.Listbox(
-            box, font=("Microsoft YaHei UI", 10), bg=CARD, fg=INK,
-            selectbackground="#1F4E78", selectforeground="white",
-            relief="flat", activestyle="none", exportselection=False)
-        self.lb_projects.pack(fill="both", expand=True, padx=4, pady=4)
-        self.lb_projects.bind("<<ListboxSelect>>", self._project_selected)
+        tree_wrap = tk.Frame(box, bg=CARD)
+        tree_wrap.pack(fill="both", expand=True, padx=2, pady=2)
+        self.project_tree = ttk.Treeview(
+            tree_wrap, style="Project.Treeview", show="tree",
+            selectmode="browse", height=20)
+        ysb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.project_tree.yview)
+        self.project_tree.configure(yscrollcommand=ysb.set)
+        self.project_tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+        self.project_tree.tag_configure("active", font=("Microsoft YaHei UI", 9, "bold"))
+        self.project_tree.tag_configure("kind", foreground="#0B3F6B")
+        self.project_tree.bind("<Button-1>", self._project_tree_click)
+        self.project_tree.bind("<Button-3>", self._project_tree_menu)
+        # 兼容旧名字（部分脚本/冒烟仍引用），实际控件是 Treeview
+        self.lb_projects = self.project_tree
         ttk.Button(side, text="＋ 新建项目", command=self.new_project).pack(fill="x", pady=(6, 2))
+        ttk.Button(side, text="✎ 重命名项目", command=self.rename_project).pack(fill="x", pady=(0, 2))
         ttk.Button(side, text="打开项目目录", command=self.open_project_dir).pack(fill="x", pady=(0, 4))
         tk.Label(side, textvariable=self.var_project, bg=BG, fg=SUB,
                  font=("Microsoft YaHei UI", 8), justify="left",
-                 wraplength=166).pack(anchor="w", padx=2)
+                 wraplength=198).pack(anchor="w", padx=2)
         self._reload_projects()
 
+    @staticmethod
+    def _type_node_text(code: int, name: str, count: int) -> str:
+        return f"   {code:02X} {name}（{count} 块）"
+
     def _reload_projects(self) -> None:
-        if not hasattr(self, "lb_projects"):
+        if not hasattr(self, "project_tree"):
             return
-        self.lb_projects.delete(0, "end")
+        self.project_tree.delete(*self.project_tree.get_children())
         for p in self.project_store.projects:
-            self.lb_projects.insert("end", p["name"])
+            pid = p["id"]
+            iid = f"proj:{pid}"
+            expanded = pid in self._expanded_projects
+            tags = ("active",) if pid == self.current_project["id"] else ()
+            self.project_tree.insert(
+                "", "end", iid=iid, text=("- " if expanded else "+ ") + p["name"],
+                open=expanded, tags=tags)
+            if expanded:
+                self._populate_project_types(iid, p)
         self._sync_project_list()
 
-    def _sync_project_list(self) -> None:
-        if not hasattr(self, "lb_projects"):
+    def _populate_project_types(self, iid: str, rec: dict) -> None:
+        """展开项目时加载该项目的实际板类型（按完整主板号解析后统计）。"""
+        for ch in self.project_tree.get_children(iid):
+            self.project_tree.delete(ch)
+        pid = rec["id"]
+        try:
+            conn = db.connect(pm.project_db_path(self.project_store.path_of(rec)))
+            try:
+                codes = db.type_list(conn)
+                rows = []
+                for code in codes:
+                    n = len(db.boards(conn, type_code=int(code)))
+                    rows.append((int(code), n))
+            finally:
+                conn.close()
+        except Exception:
+            rows = []
+        if not rows:
+            self.project_tree.insert(iid, "end", iid=f"empty:{pid}",
+                                     text="   （暂无板数据）", tags=("empty",))
             return
-        self.lb_projects.selection_clear(0, "end")
-        for i, p in enumerate(self.project_store.projects):
-            if p["id"] == self.current_project["id"]:
-                self.lb_projects.selection_set(i)
-                self.lb_projects.activate(i)
-                self.lb_projects.see(i)
-                break
+        for code, n in rows:
+            label = self._type_node_text(code, db.type_schema(code).name, n)
+            self.project_tree.insert(
+                iid, "end", iid=f"kind:{pid}:{code}", text=label, tags=("kind",))
 
-    def _project_selected(self, _event=None) -> None:
+    def _sync_project_list(self, select_iid: str | None = None) -> None:
+        if not hasattr(self, "project_tree"):
+            return
+        active = self.current_project["id"]
+        iid = f"proj:{active}"
+        for p in self.project_store.projects:
+            node = f"proj:{p['id']}"
+            if self.project_tree.exists(node):
+                tags = ("active",) if p["id"] == active else ()
+                self.project_tree.item(node, tags=tags)
+        target = select_iid
+        if not target:
+            sel = self.project_tree.selection()
+            target = sel[0] if sel and self.project_tree.exists(sel[0]) else iid
+        if self.project_tree.exists(target):
+            self.project_tree.selection_set(target)
+            self.project_tree.focus(target)
+            self.project_tree.see(target)
+
+    def _select_project_row(self, pid: str) -> None:
         if getattr(self, "_project_switching", False):
             return
-        try:
-            sel = self.lb_projects.curselection()
-            if not sel:
-                return
-            rec = self.project_store.projects[sel[0]]
-            if rec["id"] == self.current_project["id"]:
-                return
+        rec = self.project_store.get(pid)
+        if rec is None:
+            return
+        if rec["id"] != self.current_project["id"]:
             self.switch_project(rec["id"])
+
+    def _project_tree_click(self, event) -> str:
+        iid = self.project_tree.identify_row(event.y)
+        if not iid:
+            return "break"
+        self.project_tree.selection_set(iid)
+        self.project_tree.focus(iid)
+        if iid.startswith("proj:"):
+            pid = iid.split(":", 1)[1]
+            rec = self.project_store.get(pid)
+            if rec is None:
+                return "break"
+            # 点击项目行：切换为当前项目，并展开/收起其板类型
+            if pid in self._expanded_projects:
+                self._expanded_projects.discard(pid)
+                self._select_project_row(pid)
+                self._reload_projects()
+            else:
+                self._expanded_projects.add(pid)
+                self._select_project_row(pid)
+                self._reload_projects()
+            self.project_tree.selection_set(f"proj:{pid}")
+            self.project_tree.focus(f"proj:{pid}")
+            self.project_tree.see(f"proj:{pid}")
+        elif iid.startswith("kind:"):
+            parts = iid.split(":")
+            if len(parts) == 3:
+                self.open_project_type(parts[1], int(parts[2]))
+        return "break"
+
+    def open_project_type(self, pid: str, code: int) -> None:
+        """侧栏点击板类型：切到对应项目，并让数据库页只显示该类型主板。"""
+        rec = self.project_store.get(pid)
+        if rec is None:
+            return
+        self._expanded_projects.add(pid)
+        if pid != self.current_project["id"]:
+            self.switch_project(pid)
+        if not self.project_tree.exists(f"kind:{pid}:{code}"):
+            self._reload_projects()
+        try:
+            self.tab_db.set_type(code)
+            idx = self.nb.index(self.nb.select())
+            if idx != 3:
+                self.nb.select(3)
+            else:
+                self.tab_db.refresh()
+        except Exception:
+            pass
+        self._sync_project_list(select_iid=f"kind:{pid}:{code}")
+        try:
+            self.say(f"已打开项目「{rec['name']}」的 {code:02X} {db.type_schema(code).name} 主板")
+        except Exception:
+            pass
+
+    def _project_tree_menu(self, event) -> None:
+        iid = self.project_tree.identify_row(event.y)
+        if not iid:
+            return
+        self.project_tree.selection_set(iid)
+        self.project_tree.focus(iid)
+        menu = tk.Menu(self, tearoff=0)
+        if iid.startswith("proj:"):
+            pid = iid.split(":", 1)[1]
+            menu.add_command(label="重命名项目…", command=lambda: self.rename_project(pid))
+            menu.add_command(label="打开项目目录", command=self.open_project_dir)
+        elif iid.startswith("kind:"):
+            parts = iid.split(":")
+            if len(parts) == 3:
+                menu.add_command(label="打开该板类型",
+                                 command=lambda: self.open_project_type(parts[1], int(parts[2])))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _project_selected(self, _event=None) -> None:
+        """兼容入口（旧代码/脚本）：切到当前选中的项目节点。"""
+        try:
+            sel = self.project_tree.selection()
+            if sel and sel[0].startswith("proj:"):
+                self._select_project_row(sel[0].split(":", 1)[1])
         except Exception:
             pass
 
@@ -319,10 +473,34 @@ class App(tk.Tk):
             messagebox.showwarning("新建项目", str(exc), parent=self)
             return
         self.projects = self.project_store.projects
+        self._expanded_projects.add(rec["id"])
         self._reload_projects()
         self.switch_project(rec["id"])
         self.log_event("INFO", "project", "project.create",
                        f"新建项目：{rec['name']}",
+                       {"project": rec["name"], "dir": str(self.project_store.path_of(rec))})
+
+    def rename_project(self, pid: str | None = None) -> None:
+        rec = self.project_store.get(pid or self.current_project["id"])
+        if rec is None:
+            return
+        name = simpledialog.askstring(
+            "重命名项目", f"输入新的项目名称（原名称：{rec['name']}）：",
+            initialvalue=rec["name"], parent=self)
+        if name is None:
+            return
+        try:
+            rec = self.project_store.rename(rec["id"], name)
+        except Exception as exc:
+            messagebox.showwarning("重命名项目", str(exc), parent=self)
+            return
+        self.projects = self.project_store.projects
+        if rec["id"] == self.current_project["id"]:
+            self._set_project_globals(rec)
+        self._reload_projects()
+        self.say(f"项目已重命名为：{rec['name']}")
+        self.log_event("INFO", "project", "project.rename",
+                       f"重命名项目：{rec['name']}",
                        {"project": rec["name"], "dir": str(self.project_store.path_of(rec))})
 
     def open_project_dir(self) -> None:
@@ -2853,17 +3031,22 @@ class DatabaseTab(ttk.Frame):
         body.pack(fill="both", expand=True)
 
         left = ttk.Frame(body)
-        tk.Label(left, text="大方向筛选（板类型）").pack(anchor="w", pady=(0, 2))
-        self.var_type = tk.StringVar(value="全部类型")
-        cb_type = ttk.Combobox(left, textvariable=self.var_type, state="readonly", width=16)
-        cb_type.pack(fill="x", pady=(0, 4))
-        cb_type.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
-        self._type_labels: dict[str, int] = {}
+        tk.Label(left, text="板类型（按完整主板号解析）").pack(anchor="w", pady=(0, 2))
+        self.var_type = tk.StringVar(value="（选择板类型）")
+        self._type_labels: dict[str, int | None] = {
+            "（选择板类型）": None, "全部类型": -1,
+        }
+        self.cb_type = ttk.Combobox(left, textvariable=self.var_type, state="readonly", width=18,
+                                    values=list(self._type_labels))
+        self.cb_type.pack(fill="x", pady=(0, 2))
+        self.cb_type.bind("<<ComboboxSelected>>", lambda _e: self._on_type_changed())
+        ttk.Label(left, text="也可在左侧项目树中展开项目，点击板类型直接打开",
+                  style="Sub.TLabel", wraplength=180, justify="left").pack(anchor="w", pady=(0, 4))
         cols = ("board", "type", "n", "first", "last")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", height=14,
                                  selectmode="extended")
-        for c, t, w in (("board", "主板号", 96), ("type", "类型", 50),
-                        ("n", "记录数", 70), ("first", "首条", 130), ("last", "末条", 130)):
+        for c, t, w in (("board", "主板号", 108), ("type", "类型", 112),
+                        ("n", "记录数", 64), ("first", "首条", 124), ("last", "末条", 124)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="center")
         self.tree.pack(fill="both", expand=True)
@@ -2935,18 +3118,20 @@ class DatabaseTab(ttk.Frame):
         ttk.Label(right, textvariable=self.var_tip, style="Sub.TLabel",
                   wraplength=620, justify="left").pack(anchor="w", pady=(0, 6))
 
-        cols2 = ("board", "ts", "f1", "f2", "f3", "f4", "t1", "t2", "t3", "t4", "note")
-        self.pv = ttk.Treeview(right, columns=cols2, show="headings", height=18)
-        for c, t, w in (("board", "主板号", 84), ("ts", "时间", 134),
-                        ("f1", "CH1", 58), ("f2", "CH2", 58), ("f3", "CH3", 58), ("f4", "CH4", 58),
-                        ("t1", "T1", 46), ("t2", "T2", 46), ("t3", "T3", 46), ("t4", "T4", 46),
-                        ("note", "备注", 210)):
-            self.pv.heading(c, text=t)
-            self.pv.column(c, width=w, anchor="center" if c != "note" else "w")
-        sb = ttk.Scrollbar(right, orient="vertical", command=self.pv.yview)
-        self.pv.configure(yscrollcommand=sb.set)
-        self.pv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        pv_wrap = ttk.Frame(right)
+        pv_wrap.pack(fill="both", expand=True)
+        self.pv = ttk.Treeview(pv_wrap, columns=("board", "ts", "note"),
+                               show="headings", height=18)
+        ysb = ttk.Scrollbar(pv_wrap, orient="vertical", command=self.pv.yview)
+        xsb = ttk.Scrollbar(pv_wrap, orient="horizontal", command=self.pv.xview)
+        self.pv.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.pv.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        pv_wrap.rowconfigure(0, weight=1)
+        pv_wrap.columnconfigure(0, weight=1)
+        self._pv_value_cols: list[str] = []
+        self._configure_preview_columns([])
         # 键盘也能翻页
         self.pv.bind("<Next>", lambda _e: self.next_page())
         self.pv.bind("<Prior>", lambda _e: self.prev_page())
@@ -2973,14 +3158,15 @@ class DatabaseTab(ttk.Frame):
             self.conn = None
             messagebox.showerror("数据库打不开", f"{self.db_path}\n\n{exc}", parent=self)
             return
-        self.var_type.set("全部类型")
+        self.var_type.set("（选择板类型）")
         self.filt = {"t0": None, "t1": None, "conds": []}
+        self._reset_conditions()
         self.refresh()
 
     def merge_selected(self) -> None:
         """把选中的多块板并成一块（同一块板换了模块/固件，板号写法不同时用）。
 
-        合并后在目标板号下按时间戳去重；目标可以选已有的板，也可以输入新名字。
+        合并后在目标板号下保留全部读数：同一时间戳的不同读数按序号追加，完全相同的重复行跳过。
         """
         if self.conn is None:
             return
@@ -3020,7 +3206,7 @@ class DatabaseTab(ttk.Frame):
                 "确认合并",
                 f"目标板号：{target}\n"
                 f"来源：{'、'.join(names)}\n"
-                f"合计 {total:,} 条读数（时间戳重复的会只保留一条）\n\n"
+                f"合计 {total:,} 条读数（全部保留：同时间戳不同读数按序号记录，完全相同才跳过）\n\n"
                 f"确定合并吗？原始 .txt 文件不受影响，但库里的操作不可撤销。"):
             return
 
@@ -3031,9 +3217,10 @@ class DatabaseTab(ttk.Frame):
             return
         self.filt = {"t0": None, "t1": None, "conds": []}
         self.refresh()
+        self._sync_project_sidebar()
         self.select_board(r["target"])
         self.app.say(f"已合并到 {r['target']}：搬入 {r['moved']:,} 条，"
-                     f"去重 {r['dropped']:,} 条，现共 {r['total']:,} 条")
+                     f"跳过完全相同 {r['dropped']:,} 条，现共 {r['total']:,} 条")
 
     def drop_board(self) -> None:
         """删掉选中的板（连样本）。用于导错文件、板号被并成假板号时清理。"""
@@ -3056,35 +3243,61 @@ class DatabaseTab(ttk.Frame):
             return
         self.filt = {"t0": None, "t1": None, "conds": []}
         self.refresh()
+        self._sync_project_sidebar()
         self.app.say(f"已删除板 {board}（{gone:,} 条）")
+
+    def _sync_project_sidebar(self) -> None:
+        try:
+            self.app._reload_projects()
+        except Exception:
+            pass
 
     def refresh(self) -> None:
         if self.conn is None:
             return
         keep = self._selected()
         try:
-            self._type_labels = {"全部类型": 0}
+            labels: dict[str, int | None] = {"（选择板类型）": None, "全部类型": -1}
             for code in db.type_list(self.conn):
-                self._type_labels[self._type_label(code)] = code
-            cur_t = self.var_type.get()
-            self.cb_type.configure(values=list(self._type_labels))
-            if cur_t not in self._type_labels:
-                self.var_type.set("全部类型")
+                labels[self._type_label(code)] = int(code)
+            cur = self.var_type.get()
+            self._type_labels = labels
+            self.cb_type.configure(values=list(labels))
+            if cur not in labels:
+                self.var_type.set("（选择板类型）")
         except Exception:
             pass
+        self._update_cond_choices()
+        if not self._type_selected():
+            for iid in self.tree.get_children():
+                self.tree.delete(iid)
+            self._clear_preview()
+            self.var_meta.set("")
+            self.var_stat.set(
+                f"项目「{PROJECT_NAME}」 — 请在左侧项目树中选择板类型，或在上方选择板类型")
+            self.var_tip.set(
+                "尚未选择板类型：请先点击左侧项目树中的板类型（例如 06 激光位移 / 0C 倾角），"
+                "或在上方下拉框选择；也可以选「全部类型」查看整个项目。")
+            self.var_page.set("第 0 / 0 页")
+            self.total = 0
+            self.page = 1
+            for b in (self.btn_first, self.btn_prev, self.btn_next, self.btn_last):
+                b.state(["disabled"])
+            return
         tcode = self._type_code()
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         try:
-            df = db.boards(self.conn, type_code=tcode or None)
+            df = db.boards(self.conn, type_code=tcode)
         except Exception as exc:
             self.var_stat.set(f"读库失败：{exc}")
             return
-        st = db.stats(self.conn, type_code=tcode or None)
-        # 「（全部）」这一行用来翻看整个库（或当前类型筛选下的全部），不分板
+        st = db.stats(self.conn, type_code=tcode)
+        first = str(st.get("first") or "—")[:19]
+        last = str(st.get("last") or "—")[:19]
+        # 「（全部）」这一行用来翻看当前类型（或整个项目）的全部读数，不分板
         all_item = self.tree.insert("", "end", values=(
-            "（全部）", "—", f"{st['rows']:,}",
-            str(st['first'])[:19], str(st['last'])[:19]))
+            "（全部）", "—", f"{st['rows']:,}", first, last))
         self.tree.item(all_item, tags=("all",))
         self.tree.tag_configure("all", background="#F2F2F2")
         sel_iid = all_item
@@ -3093,15 +3306,18 @@ class DatabaseTab(ttk.Frame):
             if t is None or (isinstance(t, float) and t != t):
                 t_txt = "—"
             else:
-                t_txt = str(int(t))
+                try:
+                    t_txt = self._type_label(int(t))
+                except Exception:
+                    t_txt = str(int(t))
             iid = self.tree.insert("", "end", values=(r.主板号, t_txt, f"{int(r.记录数):,}",
                                                       str(r.首条)[:19], str(r.末条)[:19]))
             if keep == r.主板号:
                 sel_iid = iid
-        scope = "" if not tcode else f"（{self.var_type.get()}）"
+        scope = "（全部类型）" if tcode is None else f"（{self.var_type.get()}）"
         self.var_stat.set(
             f"项目「{PROJECT_NAME}」　{st['boards']} 块板 / {st['rows']:,} 条　"
-            f"{str(st['first'])[:19]} → {str(st['last'])[:19]}{scope}")
+            f"{first} → {last}{scope}")
         self.tree.selection_set(sel_iid)
         self.tree.focus(sel_iid)
         self.page = 1
@@ -3154,6 +3370,7 @@ class DatabaseTab(ttk.Frame):
         finally:
             conn.close()
         self.after(0, self.refresh)
+        self.after(0, self._sync_project_sidebar)
         self.after(0, lambda: self.var_tip.set("导入完成：\n" + "\n".join(lines)))
         self.after(0, lambda: self.app.say(f"入库完成，共新增 {total_new:,} 条"))
 
@@ -3182,20 +3399,127 @@ class DatabaseTab(ttk.Frame):
             self.var_size.set("100")
             return 100
 
+    def _type_key(self) -> int | None:
+        return self._type_labels.get(self.var_type.get(), None)
+
+    def _type_selected(self) -> bool:
+        return self._type_key() is not None
+
     def _type_code(self) -> int | None:
-        return self._type_labels.get(self.var_type.get())
+        key = self._type_key()
+        if key is None or key == -1:
+            return None
+        return int(key)
 
     def _type_label(self, code: int) -> str:
-        name = ep.TYPE_NAMES.get(code, f"0x{code:02X}")
-        return f"{code:02X} {name}"
+        code = int(code)
+        return f"{code:02X} {db.type_schema(code).name}"
+
+    def set_type(self, code: int | None) -> None:
+        """由侧栏项目树/外部调用：设置当前板类型并刷新。"""
+        if code is None:
+            self.var_type.set("（选择板类型）")
+        else:
+            label = self._type_label(int(code))
+            self._type_labels[label] = int(code)
+            self.var_type.set(label)
+        self._on_type_changed()
+
+    def _on_type_changed(self) -> None:
+        self._reset_conditions()
+        self.filt = {"t0": None, "t1": None, "conds": []}
+        self.page = 1
+        self.refresh()
+
+    def _channel_choices(self) -> list[str]:
+        code = self._type_code()
+        if code is not None:
+            return ["（选通道）"] + [f.label for f in db.type_schema(code).fields]
+        out = ["（选通道）"]
+        for c, s in db.SCHEMAS.items():
+            if c == 0:
+                continue
+            for f in s.fields:
+                if f.label not in out:
+                    out.append(f.label)
+        return out
+
+    def _update_cond_choices(self) -> None:
+        choices = self._channel_choices()
+        for it in getattr(self, "conds", []):
+            cb = it.get("cb")
+            if cb is not None:
+                cb.configure(values=choices)
+            if it["ch"].get() not in choices:
+                it["ch"].set("（选通道）")
+
+    def _reset_conditions(self) -> None:
+        for it in list(getattr(self, "conds", [])):
+            try:
+                it["frame"].destroy()
+            except Exception:
+                pass
+        if hasattr(self, "conds"):
+            self.conds.clear()
+            self.add_cond()
+
+    def _configure_preview_columns(self, value_cols: list[str]) -> None:
+        cols = ["board", "ts"] + [f"v{i}" for i in range(len(value_cols))] + ["note"]
+        self._pv_value_cols = list(value_cols)
+        self.pv.configure(columns=cols)
+        self.pv.heading("board", text="主板号")
+        self.pv.column("board", width=134, anchor="center", stretch=False)
+        self.pv.heading("ts", text="时间")
+        self.pv.column("ts", width=176, anchor="center", stretch=False)
+        for i, label in enumerate(value_cols):
+            c = f"v{i}"
+            self.pv.heading(c, text=label)
+            w = max(78, min(168, len(str(label)) * 15 + 30))
+            self.pv.column(c, width=w, anchor="center", stretch=False)
+        self.pv.heading("note", text="备注")
+        self.pv.column("note", width=220, anchor="w", stretch=True)
+
+    def _clear_preview(self) -> None:
+        for iid in self.pv.get_children():
+            self.pv.delete(iid)
+
+    @staticmethod
+    def _display_value(label: str, v) -> str:
+        if v is None:
+            return ""
+        try:
+            if pd.isna(v):
+                return ""
+        except Exception:
+            pass
+        if isinstance(v, str):
+            return v
+        try:
+            if any(k in label for k in ("频率", "计数")):
+                return _fmt(v, 0)
+            if "℃" in label or "°" in label or "m/s" in label:
+                return _fmt(v, 2)
+            if "激光" in label:
+                return f"{float(v):.4f}".rstrip("0").rstrip(".")
+            if "Pa" in label:
+                return _fmt(v, 1)
+            if "mm" in label:
+                return _fmt(v, 0)
+            if label in ("X", "Y", "Z"):
+                return _fmt(v, 3)
+            if label in ("原始值",):
+                return str(v)
+            return _fmt(v, 3)
+        except Exception:
+            return str(v)
 
     def load_page(self) -> None:
-        if self.conn is None:
+        if self.conn is None or not self._type_selected():
             return
         board = self._selected()
         size = self._size()
         f = getattr(self, "filt", {}) or {}
-        tcode = self._type_code() or None
+        tcode = self._type_code()
         try:
             total = db.count_samples(self.conn, board, f.get("t0"), f.get("t1"),
                                      conds=f.get("conds") or [], type_code=tcode)
@@ -3205,21 +3529,31 @@ class DatabaseTab(ttk.Frame):
         pages = max(1, (total + size - 1) // size)
         self.page = min(max(1, self.page), pages)
         self.total = total
-        df = db.query(self.conn, board, f.get("t0"), f.get("t1"),
-                      limit=size, offset=(self.page - 1) * size,
-                      conds=f.get("conds") or [], type_code=tcode)
-
-        for iid in self.pv.get_children():
-            self.pv.delete(iid)
-        for r in df.itertuples(index=False):
-            note = "" if r.备注 is None or r.备注 != r.备注 else str(r.备注)
+        try:
+            df = db.query(self.conn, board, f.get("t0"), f.get("t1"),
+                          limit=size, offset=(self.page - 1) * size,
+                          conds=f.get("conds") or [], type_code=tcode)
+        except Exception as exc:
+            self.var_tip.set(f"读库失败：{exc}")
+            return
+        self._clear_preview()
+        if len(df):
+            value_cols = [c for c in df.columns if c not in ("主板号", "时间", "备注", "来源")]
+        elif tcode is not None:
+            value_cols = [f.label for f in db.type_schema(tcode).fields]
+        else:
+            value_cols = [f.label for c, s in db.SCHEMAS.items() if c != 0 for f in s.fields]
+            value_cols = list(dict.fromkeys(value_cols))
+        self._configure_preview_columns(value_cols)
+        for rec in df.to_dict("records"):
+            note = rec.get("备注")
+            note = "" if note is None or (isinstance(note, float) and note != note) else str(note)
             if len(note) > 40:
                 note = note[:39] + "…"
-            self.pv.insert("", "end", values=(
-                r.主板号, str(r.时间)[:19],
-                _fmt(r.频率CH1), _fmt(r.频率CH2), _fmt(r.频率CH3), _fmt(r.频率CH4),
-                _fmt(r.温度CH1, 2), _fmt(r.温度CH2, 2), _fmt(r.温度CH3, 2), _fmt(r.温度CH4, 2),
-                note))
+            vals = [str(rec.get("主板号", "")), str(rec.get("时间", ""))[:23]]
+            vals += [self._display_value(label, rec.get(label)) for label in value_cols]
+            vals.append(note)
+            self.pv.insert("", "end", values=vals)
         if len(df):
             self.pv.see(self.pv.get_children()[0])
 
@@ -3228,10 +3562,10 @@ class DatabaseTab(ttk.Frame):
         self.btn_prev.state(["!disabled"] if self.page > 1 else ["disabled"])
         self.btn_next.state(["!disabled"] if self.page < pages else ["disabled"])
         self.btn_last.state(["!disabled"] if self.page < pages else ["disabled"])
-        who = board or "（全部）"
+        who = board or ("（全部类型）" if tcode is None else "（全部）")
         span = ""
         if len(df):
-            span = f"　本页 {df.时间.iloc[0][:19]} → {df.时间.iloc[-1][:19]}"
+            span = f"　本页 {str(df['时间'].iloc[0])[:23]} → {str(df['时间'].iloc[-1])[:23]}"
         cond = self._filter_text(getattr(self, "filt", {}) or {})
         head = f"{who}：每页 {size} 条{span}"
         if cond:
@@ -3270,6 +3604,8 @@ class DatabaseTab(ttk.Frame):
 
     def preview(self) -> None:
         """左侧换板时：时间框重新按这块板的实际范围预填，回到第 1 页。"""
+        if not self._type_selected():
+            return
         self.page = 1
         self.filt = {"t0": None, "t1": None, "conds": []}
         self.sync_range()
@@ -3284,10 +3620,10 @@ class DatabaseTab(ttk.Frame):
             return
         full = db.board_full_id(self.conn, board) or "未记录（重新导入一次即可补上）"
         row = self.conn.execute(
-            "SELECT module, board_type FROM board WHERE board_no=?", (board,)).fetchone()
+            "SELECT module FROM board WHERE board_no=?", (board,)).fetchone()
         module = (row["module"] if row and row["module"] else "—")
-        kind = row["board_type"] if row else None
-        kind_txt = "—" if kind is None else str(int(kind))
+        kind = db.board_code(self.conn, board)
+        kind_txt = "—" if not kind else self._type_label(int(kind))
         self.var_meta.set(
             f"当前板 {board}　类型 {kind_txt}　模块 {module}　"
             f"完整板号 {full}　（Ctrl 多选后可合并）")
@@ -3297,10 +3633,10 @@ class DatabaseTab(ttk.Frame):
         """加一条数值条件：通道 + 下限 + 上限，条件之间取「且」。"""
         row = ttk.Frame(self.cond_box)
         row.pack(fill="x", pady=1)
-        var_ch = tk.StringVar(value=ch or "（选通道）")
-        cb = ttk.Combobox(row, textvariable=var_ch, state="readonly", width=11,
-                          values=("（选通道）", "频率CH1", "频率CH2", "频率CH3", "频率CH4",
-                                  "温度CH1", "温度CH2", "温度CH3", "温度CH4"))
+        choices = self._channel_choices()
+        var_ch = tk.StringVar(value=ch if ch in choices else "（选通道）")
+        cb = ttk.Combobox(row, textvariable=var_ch, state="readonly", width=18,
+                          values=choices)
         cb.pack(side="left")
         ttk.Label(row, text="∈").pack(side="left", padx=(6, 2))
         var_lo = tk.StringVar(value=vmin)
@@ -3311,7 +3647,7 @@ class DatabaseTab(ttk.Frame):
         e_hi = ttk.Entry(row, textvariable=var_hi, width=8)
         e_hi.pack(side="left")
         ttk.Label(row, text="（留空=不限）", style="Sub.TLabel").pack(side="left", padx=(6, 0))
-        item = {"frame": row, "ch": var_ch, "vmin": var_lo, "vmax": var_hi}
+        item = {"frame": row, "ch": var_ch, "vmin": var_lo, "vmax": var_hi, "cb": cb}
         ttk.Button(row, text="删除", width=5,
                    command=lambda: self.del_cond(item)).pack(side="left", padx=(10, 0))
         for w in (cb, e_lo, e_hi):
@@ -3328,10 +3664,10 @@ class DatabaseTab(ttk.Frame):
 
     def sync_range(self) -> None:
         """把时间框预填成当前所选板（或全库）的首末时间。"""
-        if self.conn is None:
+        if self.conn is None or not self._type_selected():
             return
         try:
-            first, last = db.span(self.conn, self._selected(), self._type_code() or None)
+            first, last = db.span(self.conn, self._selected(), self._type_code())
         except Exception:
             return
         self.var_t0.set(first[:19])
@@ -3396,10 +3732,7 @@ class DatabaseTab(ttk.Frame):
         self.load_page()
 
     def clear_filter(self) -> None:
-        for it in list(self.conds):
-            it["frame"].destroy()
-        self.conds.clear()
-        self.add_cond()
+        self._reset_conditions()
         self.filt = {"t0": None, "t1": None, "conds": []}
         self.page = 1
         self.sync_range()
@@ -3472,6 +3805,7 @@ class DatabaseTab(ttk.Frame):
         if not out:
             return
         board = self._selected()
+        tcode = self._type_code()
         self.var_tip.set("正在导出筛选结果…")
 
         def work():
@@ -3479,11 +3813,11 @@ class DatabaseTab(ttk.Frame):
             try:
                 if out.lower().endswith(".csv"):
                     p = db.export_long_csv(conn, out, board, f["t0"], f["t1"],
-                                           conds=f["conds"])
+                                           conds=f["conds"], type_code=tcode)
                 else:
                     p = db.export_rows_workbook(conn, out, board, f["t0"], f["t1"],
                                                 cond_text=cond or "（未设筛选条件，导出全部）",
-                                                conds=f["conds"])
+                                                conds=f["conds"], type_code=tcode)
                 self.after(0, lambda: self.var_tip.set(f"已导出：{p}\n条件：{cond or '无'}"))
                 self.after(0, lambda: self.app.say(f"筛选结果已导出：{Path(p).name}"))
             except Exception as exc:
@@ -3549,7 +3883,8 @@ class DatabaseTab(ttk.Frame):
         msg = (f"数据包里：{len(boards)} 块板 / {info.get('rows', 0):,} 条\n"
                f"导出时间：{info.get('exported_at', '未知')}　版本：{info.get('app_version', '—')}\n"
                f"备注：{info.get('note') or '（无）'}\n\n{lines}{more}\n\n"
-               "导入会把两边合并（同一块板同一时刻只留一条），不会清空现有数据。继续吗？")
+               "导入会把两边合并：同一块板同一时间戳的不同读数按序号全部保留，"
+               "只有完全相同的重复行才跳过，不会清空现有数据。继续吗？")
         if not messagebox.askyesno("导入数据包", msg):
             return
         self.var_tip.set("正在导入数据包…")
@@ -3566,6 +3901,7 @@ class DatabaseTab(ttk.Frame):
             self.after(0, lambda: self.app.say(f"数据包已导入：新增 {r['new']:,} 条"))
             self.after(0, lambda: messagebox.showinfo("导入数据包", msg))
             self.after(0, self.refresh)
+            self.after(0, self._sync_project_sidebar)
         except Exception as exc:
             err = f"{exc}\n\n{traceback.format_exc()}"
             self.after(0, lambda: self.var_tip.set("导入失败：\n" + err))
@@ -3588,16 +3924,18 @@ class DatabaseTab(ttk.Frame):
         if not out:
             return
         only = [self._selected()] if self._selected() else None
+        tcode = self._type_code()
         self.var_tip.set("正在导出宽表…")
-        threading.Thread(target=self._export_wide, args=(out, only, f), daemon=True).start()
+        threading.Thread(target=self._export_wide, args=(out, only, f, tcode), daemon=True).start()
 
-    def _export_wide(self, out: str, only: list[str] | None, f: dict | None = None) -> None:
+    def _export_wide(self, out: str, only: list[str] | None, f: dict | None = None,
+                     type_code: int | None = None) -> None:
         f = f or {}
         conn = db.connect(self.db_path)
         try:
             p = db.export_matrix_workbook(conn, out, only=only,
                                           t0=f.get("t0"), t1=f.get("t1"),
-                                          conds=f.get("conds"))
+                                          conds=f.get("conds"), type_code=type_code)
             self.after(0, lambda: self.var_tip.set(f"宽表已保存：{p}"))
             self.after(0, lambda: self.app.say(f"宽表已保存：{p}"))
         except Exception as exc:
@@ -3621,8 +3959,9 @@ class DatabaseTab(ttk.Frame):
         if not out:
             return
         try:
+            tcode = self._type_code()
             p = db.export_long_csv(self.conn, out, self._selected(), f["t0"], f["t1"],
-                                   conds=f["conds"])
+                                   conds=f["conds"], type_code=tcode)
             self.var_tip.set(f"长表已保存：{p}\n条件：{self._filter_text(f) or '无'}")
             self.app.say(f"长表已保存：{p}")
         except Exception as exc:
@@ -3773,11 +4112,12 @@ class ExportDialog(tk.Toplevel):
         tk.Label(wrap, text="主板号（留空=全部）", bg=BG, fg=SUB).grid(row=1, column=0, sticky="w", padx=(14, 0))
         self.var_board = tk.StringVar(value=tab._selected() or "")
         tk.Entry(wrap, textvariable=self.var_board, width=20).grid(row=1, column=1, sticky="w", padx=(8, 0))
-        tk.Label(wrap, text="板类型（大方向筛选）", bg=BG, fg=SUB).grid(row=2, column=0, sticky="w", padx=(14, 0))
+        tk.Label(wrap, text="板类型（按完整主板号解析）", bg=BG, fg=SUB).grid(row=2, column=0, sticky="w", padx=(14, 0))
         self.var_type = tk.StringVar(value=tab.var_type.get())
         self.cb_type = ttk.Combobox(wrap, textvariable=self.var_type, width=18, state="readonly",
                                     values=list(tab._type_labels))
         self.cb_type.grid(row=2, column=1, sticky="w", padx=(8, 0))
+        self.cb_type.bind("<<ComboboxSelected>>", lambda _e: self._populate_channels())
         tk.Label(wrap, text="开始时间", bg=BG, fg=SUB).grid(row=3, column=0, sticky="w", padx=(14, 0))
         self.var_t0 = tk.StringVar(value=self.f.get("t0") or "")
         tk.Entry(wrap, textvariable=self.var_t0, width=20).grid(row=3, column=1, sticky="w", padx=(8, 0))
@@ -3791,15 +4131,12 @@ class ExportDialog(tk.Toplevel):
         ttk.Button(wrap, text="同步数据库页筛选", command=self._sync_filter).grid(row=6, column=1, sticky="w", padx=(8, 0))
 
         # ---------- 通道
-        lab("通道（长表按通道分文件；宽表/图表固定 8 通道）").grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 6))
+        lab("通道（长表按通道分文件；宽表/图表按通道导出）").grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 6))
         chrow = tk.Frame(wrap, bg=BG)
         chrow.grid(row=8, column=0, columnspan=2, sticky="w", padx=(14, 0))
+        self.chrow = chrow
         self.ch_vars: dict[str, tk.BooleanVar] = {}
-        for i, ch in enumerate(db.VALUE_COLS):
-            v = tk.BooleanVar(value=True)
-            self.ch_vars[ch] = v
-            tk.Checkbutton(chrow, text=ch, variable=v, bg=BG, fg=INK, activebackground=BG,
-                           selectcolor="white").pack(side="left", padx=(0, 8))
+        self._populate_channels()
 
         # ---------- 内容
         lab("内容").grid(row=9, column=0, columnspan=2, sticky="w", pady=(12, 6))
@@ -3857,6 +4194,34 @@ class ExportDialog(tk.Toplevel):
         self.geometry(f"+{x}+{y}")
 
     # ------------------------------------------------------------- 交互
+    def _channel_labels(self) -> list[str]:
+        key = self.tab._type_labels.get(self.var_type.get(), None)
+        if key is not None and key != -1:
+            return [f.label for f in db.type_schema(int(key)).fields]
+        out: list[str] = []
+        for c, s in db.SCHEMAS.items():
+            if c == 0:
+                continue
+            for f in s.fields:
+                if f.label not in out:
+                    out.append(f.label)
+        return out
+
+    def _populate_channels(self) -> None:
+        old_checked = {ch for ch, v in self.ch_vars.items() if v.get()}
+        labels = self._channel_labels()
+        keep = old_checked & set(labels)
+        if not keep:
+            keep = set(labels)
+        for w in self.chrow.winfo_children():
+            w.destroy()
+        self.ch_vars = {}
+        for ch in labels:
+            v = tk.BooleanVar(value=ch in keep)
+            self.ch_vars[ch] = v
+            tk.Checkbutton(self.chrow, text=ch, variable=v, bg=BG, fg=INK, activebackground=BG,
+                           selectcolor="white").pack(side="left", padx=(0, 8))
+
     def _sync_filter(self) -> None:
         try:
             self.f = self.tab._current_filter()
@@ -3907,7 +4272,12 @@ class ExportDialog(tk.Toplevel):
         t0, t1, conds = got
         board = self.var_board.get().strip() or None
         type_label = self.var_type.get()
-        tcode = self.tab._type_labels.get(type_label)
+        tkey = self.tab._type_labels.get(type_label, None)
+        if tkey is None:
+            self._busy = False
+            messagebox.showwarning("板类型", "请先选择板类型（或「全部类型」）。", parent=self)
+            return
+        tcode = None if tkey == -1 else int(tkey)
         channels = self._channels()
         if not (self.c_raw.get() or self.c_wide.get() or self.c_stat.get()
                 or self.c_frame.get() or self.c_chart.get()):
@@ -3943,9 +4313,7 @@ class ExportDialog(tk.Toplevel):
 
     def _board_type(self, conn, board: str) -> int:
         try:
-            row = conn.execute(
-                "SELECT board_type FROM board WHERE board_no=?", (board,)).fetchone()
-            return int(row[0]) if row and row[0] else 0
+            return int(db.board_code(conn, board) or 0)
         except Exception:
             return 0
 
@@ -3971,9 +4339,13 @@ class ExportDialog(tk.Toplevel):
             for b in boards:
                 d = self._dir_for(out_root, conn, b, self.var_split.get())
                 d.mkdir(parents=True, exist_ok=True)
+                kind = self._board_type(conn, b)
+                schema_labels = [f.label for f in db.type_schema(kind).fields]
+                b_channels = [ch for ch in channels if ch in schema_labels]
                 # 原始数据（长表）
                 if self.c_raw.get():
-                    for ch in (channels or [None]):
+                    raw_channels = b_channels if b_channels else ([] if channels else [None])
+                    for ch in raw_channels:
                         name = f"原始数据_{b}" + (f"_{ch}" if ch else "")
                         if self.var_fmt.get() == "csv":
                             p = d / f"{name}.csv"
@@ -3984,8 +4356,8 @@ class ExportDialog(tk.Toplevel):
                                                     conds=conds)
                         made.append(str(p))
                 # 处理数据（宽表，每通道一本）
-                if self.c_wide.get():
-                    for ch in channels:
+                if self.c_wide.get() and b_channels:
+                    for ch in b_channels:
                         p = d / f"处理数据_宽表_{b}_{ch}.xlsx"
                         db.export_matrix_workbook(conn, p, only=[b], t0=t0, t1=t1,
                                                   ch=ch, conds=conds)
@@ -4004,6 +4376,9 @@ class ExportDialog(tk.Toplevel):
                     made.append(f"{p}（回复 {r['reply_frames']:,} + 存储帧 {r['sample_frames']:,}）")
                 # 交互图表：反导出样本帧 → 复用 生成交互图表.build
                 if self.c_chart.get():
+                    if kind not in (0x04, 0x09):
+                        made.append(f"（图表暂不支持 {b}：{kind:02X}，已跳过）")
+                        continue
                     import 生成交互图表 as htmlgen
                     tmp = d / f"_tmp_{b}.txt"
                     db.export_raw_frames(conn, tmp, b, t0, t1, conds=conds,

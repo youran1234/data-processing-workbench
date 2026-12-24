@@ -1,54 +1,101 @@
-"""振弦数据库：以采集板号为主键，把每次解析出来的读数并进一个 SQLite 库。
+# -*- coding: utf-8 -*-
+"""振弦数据库（v1.44）：按主板号首字节解析传感器类型，每种类型用独立样本表。
 
-设计取舍
+存储结构
 --------
-* 存储用「长表」：一行 = 一块板 + 一个时间戳 + 8 个读数。
-  好处是去重简单（主键 board_id + ts）、追加便宜、按时间查快；
-  几千条到几百万条都不用改结构。
-* 出报表要「时间戳为列」时，再 piv​ot 成宽表（`matrix()`），
-  一块板一个区块、表头就是时间戳，方便横向对比同一时刻的四通道。
-* 同一个板号在多个文件里出现时，按时间戳去重（INSERT OR IGNORE），
-  重复导入不会翻倍。
+* board/reply 仍是公共表；board_type 以 7 字节完整主板号首字节为准。
+* 每种传感器类型一张样本表（sample_01 … sample_0C），公共列
+  board_id / ts / seq / note / src，数据列按协议文档定义：
+    01 接力点   raw_value
+    02 风压     wind_pressure_pa, raw_value
+    03 风速风向 wind_speed_ms, wind_direction_deg
+    04 应力应变 freq_ch1..4, temp_ch1..4
+    05 加速度   accel_x/y/z
+    06 激光位移 distance_m（单通道距离）
+    07 超声测距 distance_mm
+    08 空气     raw_value
+    09 裂缝     freq_ch1..4, temp_ch1..4
+    0A 超声风速风向 wind_direction_deg, wind_speed_ms
+    0B 温度     temp1_c, temp2_c, temp3_c
+    0C 倾角     roll_deg, pitch_deg, yaw_deg
+  未知类型落到 sample_00(raw_value)。
+* 旧版通用 sample 表在 connect() 时无损迁移到对应类型表；之后不再创建 sample。
+* 读取/筛选/导出全部按类型表动态拼装，不再把“频率CH1..温度CH4”套给所有传感器。
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
-import shutil
 import sqlite3
 import tempfile
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
 
 import 振弦应变解析 as vz
 
+# 兼容旧模块级常量（部分外部脚本/自测仍引用）
 FIELDS = ["F1", "F2", "F3", "F4", "T1", "T2", "T3", "T4"]
 PREFIX = {"F": "频率", "T": "温度"}
+
+
+@dataclass(frozen=True)
+class Field:
+    key: str
+    label: str
+    kind: str = "REAL"          # REAL / INTEGER / TEXT
+
+
+@dataclass(frozen=True)
+class TypeSchema:
+    code: int
+    name: str
+    table: str
+    fields: tuple[Field, ...]
+
+
+_LASER_FIELDS = (Field("distance_m", "激光(m)", "REAL"),)
+_STRAIN_FIELDS = tuple(
+    [Field(f"freq_ch{i}", f"频率CH{i}", "REAL") for i in range(1, 5)]
+    + [Field(f"temp_ch{i}", f"温度CH{i}(℃)", "REAL") for i in range(1, 5)]
+)
+
+SCHEMAS: dict[int, TypeSchema] = {
+    0x01: TypeSchema(0x01, "接力点", "sample_01", (Field("raw_value", "原始值", "TEXT"),)),
+    0x02: TypeSchema(0x02, "风压", "sample_02", (Field("wind_pressure_pa", "风压(Pa)"), Field("raw_value", "原始值", "INTEGER"))),
+    0x03: TypeSchema(0x03, "风速风向", "sample_03", (Field("wind_speed_ms", "风速(m/s)"), Field("wind_direction_deg", "风向(°)"))),
+    0x04: TypeSchema(0x04, "应力应变", "sample_04", _STRAIN_FIELDS),
+    0x05: TypeSchema(0x05, "加速度", "sample_05", (Field("accel_x", "X"), Field("accel_y", "Y"), Field("accel_z", "Z"))),
+    0x06: TypeSchema(0x06, "激光位移", "sample_06", _LASER_FIELDS),
+    0x07: TypeSchema(0x07, "超声测距", "sample_07", (Field("distance_mm", "距离(mm)", "INTEGER"),)),
+    0x08: TypeSchema(0x08, "空气", "sample_08", (Field("raw_value", "原始值", "TEXT"),)),
+    0x09: TypeSchema(0x09, "裂缝", "sample_09", _STRAIN_FIELDS),
+    0x0A: TypeSchema(0x0A, "超声风速风向", "sample_0A", (Field("wind_direction_deg", "风向(°)"), Field("wind_speed_ms", "风速(m/s)"))),
+    0x0B: TypeSchema(0x0B, "温度", "sample_0B", (Field("temp1_c", "温度1(℃)"), Field("temp2_c", "温度2(℃)"), Field("temp3_c", "温度3(℃)"))),
+    0x0C: TypeSchema(0x0C, "倾角", "sample_0C", (Field("roll_deg", "滚转X(°)"), Field("pitch_deg", "俯仰Y(°)"), Field("yaw_deg", "航向Z(°)"))),
+    0x00: TypeSchema(0x00, "未知", "sample_00", (Field("raw_value", "原始值", "TEXT"),)),
+}
+
+# 兼容旧常量：默认 04 应变通道名（新代码请用 value_fields(code)）
+VALUE_COLS = {
+    "频率CH1": "freq_ch1", "频率CH2": "freq_ch2", "频率CH3": "freq_ch3", "频率CH4": "freq_ch4",
+    "温度CH1": "temp_ch1", "温度CH2": "temp_ch2", "温度CH3": "temp_ch3", "温度CH4": "temp_ch4",
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS board (
     id          INTEGER PRIMARY KEY,
-    board_no    TEXT NOT NULL UNIQUE,   -- 03AA36 这种「类型+编号」
+    board_no    TEXT NOT NULL UNIQUE,
     board_type  INTEGER,
     module      TEXT,
+    board_full  TEXT,
     first_ts    TEXT,
     last_ts     TEXT,
     n_rows      INTEGER NOT NULL DEFAULT 0,
     updated_at  TEXT
 );
-CREATE TABLE IF NOT EXISTS sample (
-    board_id INTEGER NOT NULL REFERENCES board(id),
-    ts       TEXT NOT NULL,             -- 'YYYY-MM-DD HH:MM:SS.mmm'，按字符串排序即按时间排序
-    seq      INTEGER NOT NULL DEFAULT 0, -- 同一板同一时间戳内的序号（设备可能一帧/timestamp 多条读数）
-    f1 REAL, f2 REAL, f3 REAL, f4 REAL,
-    t1 REAL, t2 REAL, t3 REAL, t4 REAL,
-    note     TEXT,
-    src      TEXT,
-    PRIMARY KEY (board_id, ts, seq)
-);
-CREATE INDEX IF NOT EXISTS idx_sample_ts ON sample(ts);
 CREATE TABLE IF NOT EXISTS reply (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     recv_ts     TEXT NOT NULL,
@@ -69,9 +116,376 @@ CREATE INDEX IF NOT EXISTS idx_reply_board ON reply(board_no, recv_ts);
 """
 
 
+def type_schema(code: int | None) -> TypeSchema:
+    try:
+        return SCHEMAS[int(code or 0)]
+    except (KeyError, ValueError, TypeError):
+        return SCHEMAS[0]
+
+
+def value_fields(code: int | None) -> list[tuple[str, str]]:
+    """返回某类型的 [(物理列名, 界面标签)]。"""
+    return [(f.key, f.label) for f in type_schema(code).fields]
+
+
+def all_fields() -> list[tuple[int, str, str]]:
+    """所有已定义类型的 (类型码, 物理列名, 界面标签)，不含未知兜底表。"""
+    return [(s.code, f.key, f.label) for c, s in SCHEMAS.items() if c != 0 for f in s.fields]
+
+
+def _fields_by_label(code: int) -> dict[str, str]:
+    """某类型 显示标签/物理名 → 物理列名 的别名表。"""
+    s = type_schema(code)
+    out: dict[str, str] = {}
+    for f in s.fields:
+        out[f.label] = f.key
+        out[f.key] = f.key
+        if f.key == "raw_value":
+            out.setdefault("原始", "raw_value")
+        # 旧界面/旧 CSV 去掉 (℃) 后的写法
+        if "(℃)" in f.label:
+            out[f.label.replace("(℃)", "")] = f.key
+            out[f.label.replace("(℃)", "").replace("温度", "温度")] = f.key
+    if code in (0x04, 0x09):
+        # 旧固定列名 f1..t4，兼容老脚本
+        for i in range(1, 5):
+            out[f"f{i}"] = f"freq_ch{i}"
+            out[f"t{i}"] = f"temp_ch{i}"
+            out[f"F{i}"] = f"freq_ch{i}"
+            out[f"T{i}"] = f"temp_ch{i}"
+    return out
+
+
+def _global_label_map() -> dict[str, tuple[int, str]]:
+    out: dict[str, tuple[int, str]] = {}
+    for c, s in SCHEMAS.items():
+        if c == 0:
+            continue
+        for f in s.fields:
+            for alias in (f.label, f.key, f.label.replace("(℃)", "")):
+                out.setdefault(alias, (c, f.key))
+    return out
+
+
+_GLOBAL_LABELS = _global_label_map()
+
+
+def _schema_table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+    return row is not None
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
+
+
+def _create_type_tables(conn: sqlite3.Connection) -> None:
+    for code, s in SCHEMAS.items():
+        cols = ["board_id INTEGER NOT NULL REFERENCES board(id)",
+                "ts TEXT NOT NULL",
+                "seq INTEGER NOT NULL DEFAULT 0"]
+        for f in s.fields:
+            cols.append(f"{f.key} {f.kind}")
+        cols += ["note TEXT", "src TEXT", "PRIMARY KEY (board_id, ts, seq)"]
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {s.table} ({', '.join(cols)})")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{s.table}_ts ON {s.table}(ts)")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{s.table}_board ON {s.table}(board_id, ts)")
+
+
+def _schema_tables(conn: sqlite3.Connection, include_legacy: bool = False) -> list[TypeSchema]:
+    out = []
+    for s in SCHEMAS.values():
+        if _schema_table_exists(conn, s.table):
+            out.append(s)
+    if include_legacy and _schema_table_exists(conn, "sample"):
+        out.append(TypeSchema(0x04, "应力应变", "sample", _STRAIN_FIELDS))
+    return out
+
+
+# ------------------------------------------------------------------ 类型解析
+def board_type_from_full(board_full: str | None) -> int | None:
+    """从 7 字节完整主板号（14 位 HEX）解析板类型。首字节即类型码。"""
+    s = "".join(str(board_full or "").replace("0x", "").replace("0X", "").split()).upper()
+    if len(s) != 14:
+        return None
+    try:
+        code = int(s[:2], 16)
+    except ValueError:
+        return None
+    return code if 0x01 <= code <= 0x0C else None
+
+
+def _board_kind_expr(alias: str = "board") -> str:
+    """SQLite 表达式：按完整主板号首字节解析类型，缺失时才回落到 board_type。"""
+    full = (f"UPPER(REPLACE(REPLACE(TRIM(COALESCE({alias}.board_full,'')),"
+            f"'0x',''),'0X',''))")
+    bno = (f"UPPER(REPLACE(REPLACE(TRIM(COALESCE({alias}.board_no,'')),"
+           f"'0x',''),'0X',''))")
+    h = f"CASE WHEN LENGTH({full}) = 14 THEN {full} ELSE {bno} END"
+    parts = [f"WHEN '{c:02X}' THEN {c}" for c in range(1, 0x0D)]
+    return f"CASE SUBSTR({h},1,2) {' '.join(parts)} ELSE COALESCE({alias}.board_type,0) END"
+
+
+def normalize_board_types(conn: sqlite3.Connection, commit: bool = True) -> int:
+    """按完整主板号校正 board.board_type；返回改正条数。"""
+    updates: list[tuple[int, int, str | None]] = []
+    for r in conn.execute("SELECT id, board_no, board_full, board_type FROM board").fetchall():
+        kind = board_type_from_full(r["board_full"])
+        new_full = r["board_full"]
+        if kind is None:
+            kind = board_type_from_full(r["board_no"])
+            if kind is not None and not (r["board_full"] or "").strip():
+                new_full = str(r["board_no"]).strip().upper()
+        if kind is not None and kind != r["board_type"]:
+            updates.append((kind, int(r["id"]), new_full))
+        elif kind is not None and new_full != r["board_full"]:
+            updates.append((kind, int(r["id"]), new_full))
+    for kind, bid, new_full in updates:
+        conn.execute("UPDATE board SET board_type=?, board_full=? WHERE id=?", (kind, new_full, bid))
+    if updates and commit:
+        conn.commit()
+    return len(updates)
+
+
+def _kind_of_board(conn: sqlite3.Connection, board_id: int) -> int:
+    r = conn.execute("SELECT board_no, board_full, board_type FROM board WHERE id=?", (board_id,)).fetchone()
+    if not r:
+        return 0
+    kind = board_type_from_full(r["board_full"])
+    if kind is None:
+        kind = board_type_from_full(r["board_no"])
+    if kind is not None:
+        return kind
+    try:
+        return int(r["board_type"] or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+# ------------------------------------------------------------------ 连接与迁移
+def connect(path: Path | str) -> sqlite3.Connection:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(p), timeout=30)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA)
+        _ensure_column(conn, "board", "board_full", "TEXT")
+        normalize_board_types(conn, commit=False)
+        _create_type_tables(conn)
+        _migrate_legacy(conn)
+        normalize_board_types(conn, commit=False)
+        _recompute_board_stats(conn)
+        conn.commit()
+        return conn
+    except Exception:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()
+        raise
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in have:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        conn.commit()
+
+
+def _values_same(a, b) -> bool:
+    """宽松比较数据库值和待写入值（用于判断同主键是否完全等价）。"""
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        try:
+            return float(a) == float(b)
+        except (TypeError, ValueError, OverflowError):
+            return str(a) == str(b)
+    return str(a) == str(b)
+
+
+def _insert_preserving(conn: sqlite3.Connection, table: str, cols: list[str],
+                       values: list) -> tuple[bool, bool]:
+    """写入一行，绝不在主键冲突时静默丢数据。
+
+    返回 (inserted, identical)。若 (board_id, ts, seq) 已有完全相同的行，返回
+    (False, True)；若同主键但内容不同，则在该板该时间戳末尾追加一个新 seq 再写入；
+    写入后无变化则抛出 IntegrityError。
+    """
+    sql = f"INSERT OR IGNORE INTO {table}({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
+    before = conn.total_changes
+    conn.execute(sql, values)
+    if conn.total_changes > before:
+        return True, False
+    row = conn.execute(
+        f"SELECT {','.join(cols)} FROM {table} WHERE board_id=? AND ts=? AND seq=?",
+        (values[0], values[1], values[2])).fetchone()
+    if row is not None:
+        existing = [row[c] for c in cols] if isinstance(row, sqlite3.Row) else list(row)
+        if all(_values_same(a, b) for a, b in zip(existing, values)):
+            return False, True
+    m = conn.execute(f"SELECT MAX(seq) FROM {table} WHERE board_id=? AND ts=?",
+                     (values[0], values[1])).fetchone()
+    seq2 = (int(m[0]) if m and m[0] is not None else -1) + 1
+    vals2 = list(values)
+    vals2[2] = seq2
+    before = conn.total_changes
+    conn.execute(sql, vals2)
+    if conn.total_changes <= before:
+        raise sqlite3.IntegrityError(
+            f"无法写入 {table}: board_id={values[0]} ts={values[1]} seq={seq2}")
+    return True, False
+
+
+def _get_field_map_from_note(code: int, note: str | None) -> dict[str, object]:
+    """从旧 note JSON（以及可能的标签写法）里按当前类型 schema 映射字段。"""
+    if not note:
+        return {}
+    try:
+        obj = json.loads(note)
+    except Exception:
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    aliases = _fields_by_label(code)
+    out: dict[str, object] = {}
+    for k, v in obj.items():
+        key = aliases.get(str(k))
+        if key and key not in out and v is not None:
+            out[key] = v
+    return out
+
+
+def _coerce_field(f: Field, v):
+    if v is None:
+        return None
+    if f.kind == "TEXT":
+        return str(v)
+    try:
+        if f.kind == "INTEGER":
+            return int(round(float(v)))
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _migrate_legacy(conn: sqlite3.Connection) -> int:
+    """把旧版通用 sample 表按板类型搬迁到 sample_XX，全部安全落表后删除旧表。
+
+    任何一行写入失败都不会删旧表（事务回滚并抛出异常），避免静默丢数据。
+    """
+    if not _schema_table_exists(conn, "sample"):
+        return 0
+    cols = _table_columns(conn, "sample")
+    if not cols:
+        return 0
+    want = ["board_id", "ts"]
+    for c in ("seq", "note", "src"):
+        want.append(c if c in cols else f"NULL AS {c}")
+    for c in [f"f{i}" for i in range(1, 5)] + [f"t{i}" for i in range(1, 5)]:
+        if c in cols:
+            want.append(c)
+    rows = conn.execute(f"SELECT {', '.join(want)} FROM sample").fetchall()
+    conn.execute("SAVEPOINT migrate_legacy")
+    try:
+        n = 0
+        for r in rows:
+            d = {k: r[k] for k in r.keys()}
+            bid = int(d["board_id"])
+            kind = _kind_of_board(conn, bid)
+            s = type_schema(kind)
+            values: dict[str, object] = {}
+            # 旧固定应变列
+            for i in range(1, 5):
+                fv = d.get(f"f{i}")
+                tv = d.get(f"t{i}")
+                if fv is not None:
+                    values[f"freq_ch{i}"] = fv
+                if tv is not None:
+                    values[f"temp_ch{i}"] = tv
+            # 旧 note JSON（非应变类型全部保存在 note 中）
+            note = d.get("note") or ""
+            note_values = _get_field_map_from_note(kind, note)
+            for k, v in note_values.items():
+                values.setdefault(k, v)
+            # 只取目标类型表字段
+            clean = {f.key: _coerce_field(f, values.get(f.key)) for f in s.fields}
+            try:
+                seq = int(d.get("seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            col_names = ["board_id", "ts", "seq"] + [f.key for f in s.fields] + ["note", "src"]
+            params = [bid, d["ts"], seq] + [clean[f.key] for f in s.fields] + [note, d.get("src")]
+            _insert_preserving(conn, s.table, col_names, params)
+            n += 1
+        conn.execute("DROP INDEX IF EXISTS idx_sample_ts")
+        conn.execute("DROP TABLE sample")
+        conn.execute("RELEASE migrate_legacy")
+        conn.commit()
+        return n
+    except Exception as exc:
+        conn.execute("ROLLBACK TO migrate_legacy")
+        conn.execute("RELEASE migrate_legacy")
+        raise RuntimeError(f"旧版 sample 表迁移失败，原表已保留：{exc}") from exc
+
+
+def _recompute_board_stats(conn: sqlite3.Connection, board_ids: list[int] | None = None) -> None:
+    totals: dict[int, list] = {}
+    for s in _schema_tables(conn):
+        sql = f"SELECT board_id, COUNT(*) AS n, MIN(ts) AS a, MAX(ts) AS z FROM {s.table} GROUP BY board_id"
+        for r in conn.execute(sql).fetchall():
+            bid = int(r["board_id"])
+            t = totals.setdefault(bid, [0, None, None])
+            t[0] += int(r["n"])
+            if r["a"] and (t[1] is None or r["a"] < t[1]):
+                t[1] = r["a"]
+            if r["z"] and (t[2] is None or r["z"] > t[2]):
+                t[2] = r["z"]
+    ids = board_ids if board_ids is not None else [int(r[0]) for r in conn.execute("SELECT id FROM board").fetchall()]
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for bid in ids:
+        n, a, z = totals.get(bid, [0, None, None])
+        conn.execute("UPDATE board SET n_rows=?, first_ts=?, last_ts=?, updated_at=? WHERE id=?",
+                     (n, a, z, now, bid))
+
+
+def _move_board_rows(conn: sqlite3.Connection, bid: int, old_code: int, new_code: int) -> None:
+    """板类型变化时，把旧类型表里该板的行迁移到新类型表（按字段 key/label 映射）。"""
+    if old_code == new_code:
+        return
+    old = type_schema(old_code)
+    new = type_schema(new_code)
+    if not _schema_table_exists(conn, old.table):
+        return
+    aliases = _fields_by_label(new_code)
+    rows = conn.execute(f"SELECT * FROM {old.table} WHERE board_id=?", (bid,)).fetchall()
+    new_cols = ["board_id", "ts", "seq"] + [f.key for f in new.fields] + ["note", "src"]
+    for r in rows:
+        rd = {k: r[k] for k in r.keys()}
+        vals: dict[str, object] = {}
+        for f in old.fields:
+            v = rd.get(f.key)
+            if v is None:
+                continue
+            k2 = aliases.get(f.label) or aliases.get(f.key)
+            if k2:
+                vals[k2] = v
+        clean = {f.key: _coerce_field(f, vals.get(f.key)) for f in new.fields}
+        _insert_preserving(
+            conn, new.table, new_cols,
+            [bid, rd["ts"], int(rd.get("seq") or 0)]
+            + [clean[f.key] for f in new.fields] + [rd.get("note"), rd.get("src")])
+    conn.execute(f"DELETE FROM {old.table} WHERE board_id=?", (bid,))
+
+
+# ------------------------------------------------------------------ 公共记录
 def insert_reply(conn: sqlite3.Connection, reply: dict,
                  src: str = "串口实时", commit: bool = True) -> None:
-    """记录一条设备应答（唤醒/休眠/读时钟/采集等），同一帧不去重，按发生顺序追加。"""
     conn.execute(
         "INSERT INTO reply(recv_ts, board_no, board_full, module, type_code, type_name,"
         " cmd, cmd_name, payload_hex, summary, raw_hex, src)"
@@ -88,191 +502,289 @@ def insert_reply(conn: sqlite3.Connection, reply: dict,
         conn.commit()
 
 
-def board_type_from_full(board_full: str | None) -> int | None:
-    """从 7 字节完整主板号（14 位 HEX）解析板类型。
-
-    主板号首字节就是传感器类型（04 应力应变、06 激光位移、09 裂缝、0C 倾角…），
-    所以数据库分组/筛选以主板号为准，而不是各导入入口带来的元数据。
-    短号（如 03AA / 0001）只是尾号，不能用来判断类型。
-    """
-    s = "".join(str(board_full or "").replace("0x", "").replace("0X", "").split())
-    s = s.upper()
-    if len(s) != 14:
-        return None
-    try:
-        code = int(s[:2], 16)
-    except ValueError:
-        return None
-    return code if 0x01 <= code <= 0x0C else None
-
-
-def normalize_board_types(conn: sqlite3.Connection, commit: bool = True) -> int:
-    """按主板号重新校正库里所有板的 board_type；返回改正的条数。"""
-    updates: list[tuple[int, int]] = []
-    for r in conn.execute("SELECT id, board_full, board_type FROM board").fetchall():
-        kind = board_type_from_full(r["board_full"])
-        if kind is not None and kind != r["board_type"]:
-            updates.append((kind, int(r["id"])))
-    for kind, bid in updates:
+def _ensure_board(conn: sqlite3.Connection, dev: str, full: str, mod: str | None,
+                  fallback_kind: int | None = None) -> tuple[int, int]:
+    """确保 board 存在并校正类型；返回 (board_id, kind)。类型变化时同步搬表。"""
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    full = (full or "").strip().upper()
+    kind_from_full = board_type_from_full(full)
+    if kind_from_full is None:
+        kind_from_full = board_type_from_full(dev)
+        if kind_from_full is not None and not full:
+            full = str(dev).strip().upper()
+    row = conn.execute("SELECT id, board_type, board_full FROM board WHERE board_no=?", (dev,)).fetchone()
+    if row is None:
+        kind = kind_from_full if kind_from_full is not None else (fallback_kind if fallback_kind is not None else 4)
+        cur = conn.execute(
+            "INSERT INTO board(board_no, board_type, module, board_full, updated_at) VALUES (?,?,?,?,?)",
+            (dev, kind, mod or None, full or None, now))
+        return int(cur.lastrowid), kind
+    bid = int(row["id"])
+    old_kind = _kind_of_board(conn, bid)
+    old_full = row["board_full"] or ""
+    kind = kind_from_full if kind_from_full is not None else (old_kind or fallback_kind or 4)
+    if full or mod:
+        conn.execute(
+            "UPDATE board SET board_full=COALESCE(NULLIF(?, ''), board_full), "
+            "module=COALESCE(NULLIF(?, ''), module), board_type=? WHERE id=?",
+            (full, mod or "", kind, bid))
+    elif kind != old_kind:
         conn.execute("UPDATE board SET board_type=? WHERE id=?", (kind, bid))
-    if updates and commit:
-        conn.commit()
-    return len(updates)
+    if kind != old_kind and _schema_table_exists(conn, type_schema(kind).table):
+        _move_board_rows(conn, bid, old_kind, kind)
+    return bid, kind
 
 
-# ------------------------------------------------------------------ 连接
-def connect(path: Path | str) -> sqlite3.Connection:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(SCHEMA)
-    _ensure_column(conn, "board", "board_full", "TEXT")
-    _ensure_sample_seq(conn)
-    normalize_board_types(conn)
-    return conn
+def _records_from_legacy_tuple(tup, kind: int):
+    """兼容旧 upsert_rows 的 tuple: (ts, f1..f4, t1..t4, note)。返回 (ts, fields, note, seq)。"""
+    ts = tup[0]
+    vals = list(tup[1:])
+    note = ""
+    if len(vals) >= 9:
+        note = str(vals[8] or "")
+    fields: dict[str, object] = {}
+    if kind in (0x04, 0x09):
+        for i in range(4):
+            if i < len(vals) and vals[i] is not None:
+                fields[f"freq_ch{i + 1}"] = vals[i]
+        for i in range(4):
+            if 4 + i < len(vals) and vals[4 + i] is not None:
+                fields[f"temp_ch{i + 1}"] = vals[4 + i]
+    # 对非应变板，旧 tuple 的 f/t 中没有意义；数据在 note JSON
+    if note:
+        for k, v in _get_field_map_from_note(kind, note).items():
+            fields.setdefault(k, v)
+    return ts, fields, note, None
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
-    """老库升级：缺列就补上（board.board_full 是 v1.6 加的）。"""
-    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-    if column not in have:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
-        conn.commit()
+def upsert_records(conn: sqlite3.Connection,
+                   per_board: dict[str, list[dict]],
+                   src: str = "", module: str | None = None,
+                   fulls: dict[str, str] | None = None,
+                   modules: dict[str, str] | None = None,
+                   kinds: dict[str, int] | None = None,
+                   keep_duplicates: bool = False) -> dict:
+    """按传感器类型分表写入记录。
 
-
-def _ensure_sample_seq(conn: sqlite3.Connection) -> None:
-    """v1.43：老库样本主键 (board_id, ts) 升级为 (board_id, ts, seq)。
-
-    设备的应答有时会给出同一时间戳但数值不同的多条读数（例如 0x0A 连续三组
-    共用同一个 10ms 精度时间戳）。老主键会把它们静默去重掉，seq 用来区分同一
-    时间戳内的第几条读数；已有数据全部补 seq=0，不丢旧数据。
+    per_board: {板号: [{"ts": 时间, "fields": {物理列名或中文标签: 值},
+                        "note": 备注(可选), "seq": 序号(可选)}, ...]}
+    keep_duplicates=True 时同一板同一时间戳的读数按已有最大 seq+1 追加，
+    实时采集不会静默丢掉同时间戳的多条读数；False 时同批次同 ts 从 seq=0 递增，
+    重复导入同一数据会被主键幂等去重。
     """
-    info = conn.execute("PRAGMA table_info(sample)").fetchall()
-    cols = [r[1] for r in info]
-    pk = [r[1] for r in sorted((r for r in info if r[5]),
-                               key=lambda r: r[5])]
-    if "seq" in cols and pk == ["board_id", "ts", "seq"]:
-        return
-    conn.commit()
-    conn.execute("DROP INDEX IF EXISTS idx_sample_ts")
-    conn.execute("ALTER TABLE sample RENAME TO _sample_old_v43")
-    conn.execute("""
-        CREATE TABLE sample (
-            board_id INTEGER NOT NULL REFERENCES board(id),
-            ts       TEXT NOT NULL,
-            seq      INTEGER NOT NULL DEFAULT 0,
-            f1 REAL, f2 REAL, f3 REAL, f4 REAL,
-            t1 REAL, t2 REAL, t3 REAL, t4 REAL,
-            note     TEXT,
-            src      TEXT,
-            PRIMARY KEY (board_id, ts, seq)
-        )
-    """)
-    seq_expr = "seq" if "seq" in cols else "0"
-    conn.execute(
-        "INSERT INTO sample(board_id, ts, seq, f1, f2, f3, f4, t1, t2, t3, t4, note, src) "
-        f"SELECT board_id, ts, {seq_expr}, f1, f2, f3, f4, t1, t2, t3, t4, note, src "
-        "FROM _sample_old_v43")
-    conn.execute("DROP TABLE _sample_old_v43")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_sample_ts ON sample(ts)")
-    conn.commit()
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    fulls = fulls or {}
+    modules = modules or {}
+    kinds = kinds or {}
+    total = new = 0
+    conn.execute("SAVEPOINT upsert_records")
+    try:
+        for dev, recs in per_board.items():
+            full = (fulls.get(dev) or "").strip().upper()
+            mod = modules.get(dev) or module
+            fallback = kinds.get(dev)
+            bid, kind = _ensure_board(conn, dev, full, mod, fallback)
+            schema = type_schema(kind)
+            aliases = _fields_by_label(kind)
+            table = schema.table
+            # existing seq
+            next_seq: dict[str, int] = {}
+            if keep_duplicates:
+                for r in conn.execute(f"SELECT ts, MAX(seq) AS m FROM {table} WHERE board_id=? GROUP BY ts", (bid,)).fetchall():
+                    next_seq[r["ts"]] = int(r["m"] if r["m"] is not None else -1) + 1
+            reserved: dict[str, set[int]] = {}
+            prepared: list[tuple[str, int | None, dict, str]] = []
+            for rec in recs:
+                ts = rec["ts"]
+                parsed_ts = None
+                if isinstance(ts, dt.datetime):
+                    ts = _stamp(ts)
+                else:
+                    parsed_ts = _parse_ts(str(ts))
+                    ts = _stamp(parsed_ts) if parsed_ts else str(ts)
+                raw_fields = rec.get("fields") or rec.get("values") or {}
+                values: dict[str, object] = {}
+                extras: dict[str, object] = {}
+                for k, v in raw_fields.items():
+                    if k == "类型":
+                        continue
+                    key = aliases.get(str(k))
+                    if key:
+                        if v is not None:
+                            values[key] = v
+                    elif v is not None:
+                        extras[str(k)] = v
+                clean = {f.key: _coerce_field(f, values.get(f.key)) for f in schema.fields}
+                note = rec.get("note") or ""
+                if extras:
+                    extra_txt = json.dumps(extras, ensure_ascii=False)
+                    note = (note + " " + extra_txt).strip() if note else extra_txt
+                explicit = None
+                if rec.get("seq") is not None and not keep_duplicates:
+                    try:
+                        explicit = int(rec["seq"])
+                    except (TypeError, ValueError):
+                        explicit = None
+                if explicit is not None:
+                    reserved.setdefault(ts, set()).add(explicit)
+                prepared.append((ts, explicit, clean, note))
+            cols = ["board_id", "ts", "seq"] + [f.key for f in schema.fields] + ["note", "src"]
+            rows = []
+            for ts, explicit, clean, note in prepared:
+                if keep_duplicates:
+                    seq = next_seq.get(ts, 0)
+                    next_seq[ts] = seq + 1
+                elif explicit is not None:
+                    seq = explicit
+                    next_seq[ts] = max(next_seq.get(ts, 0), seq + 1)
+                else:
+                    seq = next_seq.get(ts, 0)
+                    while seq in reserved.get(ts, ()):
+                        seq += 1
+                    next_seq[ts] = seq + 1
+                rows.append([bid, ts, seq] + [clean[f.key] for f in schema.fields] + [note, src])
+            before = conn.total_changes
+            ph = ",".join("?" * len(cols))
+            conn.executemany(f"INSERT OR IGNORE INTO {table}({','.join(cols)}) VALUES ({ph})", rows)
+            new += conn.total_changes - before
+            total += len(rows)
+            _recompute_board_stats(conn, [bid])
+        conn.execute("RELEASE upsert_records")
+        conn.commit()
+    except Exception:
+        conn.execute("ROLLBACK TO upsert_records")
+        conn.execute("RELEASE upsert_records")
+        raise
+    return {"boards": len(per_board), "total": total, "new": new, "dup": total - new}
 
 
+def upsert_rows(conn: sqlite3.Connection, per_board: dict[str, list[tuple]],
+                src: str = "", module: str | None = None,
+                fulls: dict[str, str] | None = None,
+                modules: dict[str, str] | None = None,
+                keep_duplicates: bool = False) -> dict:
+    """兼容旧接口的元组版 upsert（04/09 应变 tuple 或带 note JSON 的记录）。"""
+    fulls = fulls or {}
+    per_records: dict[str, list[dict]] = {}
+    for dev, rows in per_board.items():
+        full = (fulls.get(dev) or "").strip().upper()
+        row = conn.execute("SELECT board_type FROM board WHERE board_no=?", (dev,)).fetchone()
+        kind = board_type_from_full(full) or (int(row["board_type"]) if row and row["board_type"] is not None else 4)
+        recs = []
+        for tup in rows:
+            ts, fields, note, seq = _records_from_legacy_tuple(tup, kind)
+            recs.append({"ts": ts, "fields": fields, "note": note, "seq": seq})
+        per_records[dev] = recs
+    return upsert_records(conn, per_records, src=src, module=module,
+                          fulls=fulls, modules=modules, keep_duplicates=keep_duplicates)
+
+
+# ------------------------------------------------------------------ 导入
 def merge_boards(conn: sqlite3.Connection, sources: list[str], target: str,
                  board_full: str = "", module: str = "") -> dict:
-    """把若干块板的数据并到 target 名下（时间戳重复的只留一条）。
-
-    用于「同一块板换了通讯模块/固件，板号写法不一致」的情况：
-    选 2..N 行 → 合并 → 样本的 board_id 全部指向 target，其它板行删除。
-    """
     sources = [s for s in dict.fromkeys(sources) if s]
     if not sources:
         raise ValueError("没有选中要合并的板")
     if len(sources) == 1 and sources[0] == target:
         return {"target": target, "sources": sources, "moved": 0, "dropped": 0, "total": 0}
-
-    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ids = {}
-    for name in sources + [target]:
-        row = conn.execute("SELECT id FROM board WHERE board_no=?", (name,)).fetchone()
-        ids[name] = row["id"] if row else None
-
-    if ids[target] is None:
-        kind = conn.execute(
-            "SELECT board_type FROM board WHERE board_no=?", (sources[0],)).fetchone()
-        conn.execute(
-            "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
-            "VALUES (?,?,?,?,?)",
-            (target, kind["board_type"] if kind else None, module or None,
-             board_full or None, now))
-        ids[target] = conn.execute(
-            "SELECT id FROM board WHERE board_no=?", (target,)).fetchone()["id"]
-    tid = ids[target]
-
-    moved = dropped = 0
-    for name in sources:
-        sid = ids[name]
-        if sid is None or sid == tid:
-            continue
-        src_rows = conn.execute(
-            "SELECT COUNT(*) FROM sample WHERE board_id=?", (sid,)).fetchone()[0]
-        before = conn.total_changes
-        # 按 (board_id, ts, seq) 并入 target；只有同时间戳且同 seq 的重复项才丢弃
-        conn.execute(
-            "INSERT OR IGNORE INTO sample"
-            "(board_id, ts, seq, f1, f2, f3, f4, t1, t2, t3, t4, note, src) "
-            "SELECT ?, ts, seq, f1, f2, f3, f4, t1, t2, t3, t4, note, src "
-            "FROM sample WHERE board_id=?", (tid, sid))
-        ins = conn.total_changes - before
-        moved += ins
-        dropped += int(src_rows) - ins
-        conn.execute("DELETE FROM sample WHERE board_id=?", (sid,))
-        conn.execute("DELETE FROM board WHERE id=?", (sid,))
-
-    conn.execute(
-        """UPDATE board SET n_rows=(SELECT COUNT(*) FROM sample WHERE board_id=?),
-                            first_ts=(SELECT MIN(ts) FROM sample WHERE board_id=?),
-                            last_ts=(SELECT MAX(ts) FROM sample WHERE board_id=?),
-                            board_full=COALESCE(NULLIF(?, ''), board_full),
-                            module=COALESCE(NULLIF(?, ''), module),
-                            updated_at=? WHERE id=?""",
-        (tid, tid, tid, board_full, module, now, tid))
-    normalize_board_types(conn, commit=False)
-    row = conn.execute("SELECT n_rows FROM board WHERE id=?", (tid,)).fetchone()
-    conn.commit()
-    return {"target": target, "sources": sources, "moved": moved,
-            "dropped": dropped, "total": int(row["n_rows"]) if row else 0}
+    conn.execute("SAVEPOINT merge_boards")
+    try:
+        now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ids: dict[str, int | None] = {}
+        for name in sources + [target]:
+            row = conn.execute("SELECT id FROM board WHERE board_no=?", (name,)).fetchone()
+            ids[name] = int(row["id"]) if row else None
+        # 目标新建时继承源板的完整板号/模块/类型
+        src_info = conn.execute("SELECT board_type, board_full, module FROM board WHERE board_no=?",
+                                (sources[0],)).fetchone()
+        full = (board_full or (src_info["board_full"] if src_info else "") or "").strip().upper()
+        mod = module or (src_info["module"] if src_info else "")
+        if ids[target] is None:
+            kind = board_type_from_full(full)
+            if kind is None and src_info:
+                kind = int(src_info["board_type"] or 0)
+            if not full and board_type_from_full(target) is not None:
+                full = str(target).strip().upper()
+                kind = board_type_from_full(full)
+            cur = conn.execute(
+                "INSERT INTO board(board_no, board_type, module, board_full, updated_at) VALUES (?,?,?,?,?)",
+                (target, kind, mod or None, full or None, now))
+            ids[target] = int(cur.lastrowid)
+        tid = int(ids[target])
+        # 若目标类型与源类型不同，按类型表逐行搬；同类型直接 SQL 搬
+        target_kind = _kind_of_board(conn, tid)
+        if full:
+            fk = board_type_from_full(full)
+            if fk is not None and fk != target_kind:
+                # 先把目标原有数据安全迁到新类型表，不能让它孤立在旧表
+                _move_board_rows(conn, tid, target_kind, fk)
+                conn.execute("UPDATE board SET board_type=? WHERE id=?", (fk, tid))
+                target_kind = fk
+        moved = dropped = 0
+        for name in sources:
+            sid = ids[name]
+            if sid is None or sid == tid:
+                continue
+            for s in _schema_tables(conn):
+                src_rows = conn.execute(f"SELECT COUNT(*) FROM {s.table} WHERE board_id=?", (sid,)).fetchone()[0]
+                if not src_rows:
+                    continue
+                tschema = type_schema(target_kind)
+                aliases = _fields_by_label(target_kind)
+                rows = conn.execute(f"SELECT * FROM {s.table} WHERE board_id=?", (sid,)).fetchall()
+                cols = ["board_id", "ts", "seq"] + [f.key for f in tschema.fields] + ["note", "src"]
+                for r in rows:
+                    rd = {k: r[k] for k in r.keys()}
+                    vals: dict[str, object] = {}
+                    for f in s.fields:
+                        v = rd.get(f.key)
+                        if v is None:
+                            continue
+                        k2 = aliases.get(f.label) or aliases.get(f.key)
+                        if k2:
+                            vals[k2] = v
+                    clean = {f.key: _coerce_field(f, vals.get(f.key)) for f in tschema.fields}
+                    inserted, identical = _insert_preserving(
+                        conn, tschema.table, cols,
+                        [tid, rd["ts"], int(rd.get("seq") or 0)]
+                        + [clean[f.key] for f in tschema.fields]
+                        + [rd.get("note"), rd.get("src")])
+                    if inserted:
+                        moved += 1
+                    elif identical:
+                        dropped += 1
+                conn.execute(f"DELETE FROM {s.table} WHERE board_id=?", (sid,))
+            conn.execute("DELETE FROM board WHERE id=?", (sid,))
+        conn.execute("UPDATE board SET board_full=COALESCE(NULLIF(?, ''), board_full), "
+                     "module=COALESCE(NULLIF(?, ''), module), updated_at=? WHERE id=?",
+                     (full, mod, now, tid))
+        normalize_board_types(conn, commit=False)
+        _recompute_board_stats(conn)
+        row = conn.execute("SELECT n_rows FROM board WHERE id=?", (tid,)).fetchone()
+        conn.execute("RELEASE merge_boards")
+        conn.commit()
+        return {"target": target, "sources": sources, "moved": moved, "dropped": dropped,
+                "total": int(row["n_rows"]) if row else 0}
+    except Exception:
+        conn.execute("ROLLBACK TO merge_boards")
+        conn.execute("RELEASE merge_boards")
+        raise
 
 
 def board_key(meta: dict, device: str | None = None) -> str:
-    """统一的主板号写法：类型低字节 + 号尾字节，例如 03AA / 0001。
-
-    解析器给出的 device（大包里的 Device 列）已经是这个形式，直接用；
-    一份文件里可能有多块板（64 字节包交替上传），必须用 device 指定是哪块，
-    否则会把两块板并成一个「03AA、0001」的假板号。
-    """
     if device:
         return str(device)
     label = vz.board_label(meta)
     return label if label and label != "—" else str(meta.get("name", "未知"))
 
 
-# ------------------------------------------------------------------ 导入
-def import_frames(conn: sqlite3.Connection, df: pd.DataFrame, meta: dict,
-                  src: str = "") -> dict:
-    """把一份解析结果并入库；返回 {board, total, new, dup}。
-
-    若 df 里有多个 Device（同一文件交替上传），按设备拆开分别入库。
-    """
+def import_frames(conn: sqlite3.Connection, df: pd.DataFrame, meta: dict, src: str = "") -> dict:
     if "Device" in df.columns:
         groups = list(df.groupby("Device", sort=False))
     else:
         groups = [(None, df)]
     if len(groups) == 1 and groups[0][0] is None:
         return _import_one(conn, df, board_key(meta), meta, src)
-
     rows, total, new = [], 0, 0
     for dev, part in groups:
         key = board_key(meta, dev)
@@ -290,159 +802,84 @@ def import_frames(conn: sqlite3.Connection, df: pd.DataFrame, meta: dict,
 
 def _import_one(conn: sqlite3.Connection, df: pd.DataFrame, key: str,
                 meta: dict, src: str) -> dict:
-    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    # 同一块板的 155 文件解析（短号）与实时/64 字节（完整板号）可能写法不同；
-    # 若库中已有完整板号对应的板，沿用它的 board_no，避免再建一个「0004」。
     full = "".join(str(meta.get("board_full") or "").replace("0x", "")
                    .replace("0X", "").split()).upper()
-    kind = board_type_from_full(full) or meta.get("board_type")
+    kind = board_type_from_full(full) or meta.get("board_type") or 4
+    try:
+        kind = int(kind)
+    except (TypeError, ValueError):
+        kind = 4
     if full:
         hit = conn.execute(
-            "SELECT board_no FROM board WHERE board_full=? ORDER BY n_rows DESC, id LIMIT 1",
-            (full,)).fetchone()
+            "SELECT board_no FROM board WHERE board_full=? ORDER BY n_rows DESC, id LIMIT 1", (full,)).fetchone()
         if hit and hit["board_no"]:
             key = hit["board_no"]
-    row = conn.execute("SELECT id, n_rows FROM board WHERE board_no=?", (key,)).fetchone()
-    if row is None:
-        cur = conn.execute(
-            "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
-            "VALUES (?,?,?,?,?)",
-            (key, kind, meta.get("module"),
-             full or None, now))
-        board_id = cur.lastrowid
-    else:
-        board_id = row["id"]
-        if full:
-            # 同 upsert_rows：完整板号以最近一次导入为准，不保留首次看到的旧值
-            conn.execute(
-                "UPDATE board SET board_full=?, "
-                "module=COALESCE(NULLIF(?, ''), module), "
-                "board_type=COALESCE(?, board_type) WHERE id=?",
-                (full, meta.get("module") or "", kind, board_id))
-            conn.commit()
-
-    cols = ["ts", "f1", "f2", "f3", "f4", "t1", "t2", "t3", "t4", "note"]
-    payload = []
-    for r in df.itertuples(index=False):
-        ts = r.ts if isinstance(r.ts, dt.datetime) else pd.to_datetime(r.ts).to_pydatetime()
-        note = getattr(r, "Note", "") or ""
-        payload.append((
-            ts.strftime("%Y-%m-%d %H:%M:%S.") + f"{ts.microsecond // 1000:03d}",
-            _num(getattr(r, "Freq_CH1", None)), _num(getattr(r, "Freq_CH2", None)),
-            _num(getattr(r, "Freq_CH3", None)), _num(getattr(r, "Freq_CH4", None)),
-            _num(getattr(r, "Temp_CH1", None)), _num(getattr(r, "Temp_CH2", None)),
-            _num(getattr(r, "Temp_CH3", None)), _num(getattr(r, "Temp_CH4", None)),
-            str(note), ))
-
-    before = conn.total_changes
-    seen_seq: dict[str, int] = {}
-    rows = []
-    for p in payload:
-        seq = seen_seq.get(p[0], 0)
-        seen_seq[p[0]] = seq + 1
-        rows.append((board_id, *p, src, seq))
-    conn.executemany(
-        f"INSERT OR IGNORE INTO sample(board_id,{','.join(cols)},src,seq) "
-        f"VALUES (?,{','.join('?' * len(cols))},?,?)", rows)
-    new = conn.total_changes - before
-    conn.execute(
-        """UPDATE board SET n_rows=(SELECT COUNT(*) FROM sample WHERE board_id=?),
-                            first_ts=(SELECT MIN(ts) FROM sample WHERE board_id=?),
-                            last_ts=(SELECT MAX(ts) FROM sample WHERE board_id=?),
-                            updated_at=? WHERE id=?""",
-        (board_id, board_id, board_id, now, board_id))
-    conn.commit()
-    return {"board": key, "total": len(payload), "new": new, "dup": len(payload) - new}
+    aliases = _fields_by_label(kind)
+    recs = []
+    for row in df.to_dict("records"):
+        ts_val = row.get("ts")
+        if ts_val is None:
+            ts_val = row.get("时间") if row.get("时间") is not None else row.get("Timestamp")
+        ts = ts_val if isinstance(ts_val, dt.datetime) else pd.to_datetime(ts_val).to_pydatetime()
+        fields: dict[str, object] = {}
+        for i in range(1, 5):
+            if kind not in (0x04, 0x09):
+                break
+            fv = _num(row.get(f"Freq_CH{i}"))
+            tv = _num(row.get(f"Temp_CH{i}"))
+            if fv is not None:
+                fields[f"freq_ch{i}"] = fv
+            if tv is not None:
+                fields[f"temp_ch{i}"] = tv
+        skip = {"ts", "Note", "备注", "No", "Interval", "Burst", "BurstIndex",
+                "Filler", "ms", "dow", "Timestamp", "Flag", "时间"}
+        for k, v in row.items():
+            ks = str(k).strip()
+            if ks in skip or v is None:
+                continue
+            try:
+                if pd.isna(v):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            if ks.startswith("Freq_CH") and kind in (0x04, 0x09):
+                continue
+            if ks.startswith("Temp_CH") and kind in (0x04, 0x09):
+                continue
+            field_key = aliases.get(ks)
+            if field_key:
+                fields[field_key] = v
+        note = str(row.get("Note") or row.get("备注") or "")
+        for k, v in _get_field_map_from_note(kind, note).items():
+            fields.setdefault(k, v)
+        recs.append({"ts": _stamp(ts), "fields": fields, "note": note})
+    r = upsert_records(conn, {key: recs}, src=src,
+                       fulls={key: full} if full else {},
+                       modules={key: meta.get("module")} if meta.get("module") else {},
+                       kinds={key: int(kind)} if kind else None)
+    return {"board": key, "total": r["total"], "new": r["new"], "dup": r["dup"]}
 
 
 def delete_board(conn: sqlite3.Connection, board_no: str) -> int:
-    """整块板连样本一起删掉（导入错了、板号合并错了时用）；返回删掉的样本条数。"""
     row = conn.execute("SELECT id FROM board WHERE board_no=?", (board_no,)).fetchone()
     if row is None:
         return 0
-    bid = row["id"]
-    n = conn.execute("SELECT COUNT(*) FROM sample WHERE board_id=?", (bid,)).fetchone()[0]
-    conn.execute("DELETE FROM sample WHERE board_id=?", (bid,))
+    bid = int(row["id"])
+    n = 0
+    for s in _schema_tables(conn):
+        n += int(conn.execute(f"SELECT COUNT(*) FROM {s.table} WHERE board_id=?", (bid,)).fetchone()[0])
+        conn.execute(f"DELETE FROM {s.table} WHERE board_id=?", (bid,))
     conn.execute("DELETE FROM board WHERE id=?", (bid,))
     conn.commit()
-    return int(n)
-
-
-def upsert_rows(conn: sqlite3.Connection, per_board: dict[str, list[tuple]],
-                src: str = "", module: str | None = None,
-                fulls: dict[str, str] | None = None,
-                modules: dict[str, str] | None = None,
-                keep_duplicates: bool = False) -> dict:
-    """把 {设备: [(ts, f1..f4, t1..t4, note), ...]} 并入库。
-
-    fulls / modules 可选：这块板对应的 7 字节完整板号、通讯模块号
-    （实时采集时每帧都带着，顺手补进 board 表）。
-    keep_duplicates=True：实时采集追加模式，同一板同一时间戳的多条读数按到达
-    顺序分配递增 seq 全部保留；False（默认）：导入/合并幂等模式，同一批次的
-    同时间戳按第 0/1/2… 条分配 seq，同一文件再导入一次会被主键去重。
-    """
-    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    fulls = fulls or {}
-    modules = modules or {}
-    total = new = 0
-    for dev, payload in per_board.items():
-        full = fulls.get(dev) or ""
-        mod = modules.get(dev) or module
-        r = conn.execute("SELECT id FROM board WHERE board_no=?", (dev,)).fetchone()
-        if r is None:
-            # 板号 7 字节的首字节就是传感器类型（04 应力应变、09 裂缝…）
-            kind = board_type_from_full(full)
-            cur = conn.execute(
-                "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
-                "VALUES (?,?,?,?,?)",
-                (dev, kind, mod, full, now))
-            bid = cur.lastrowid
-        else:
-            bid = r["id"]
-            if full or mod:
-                # 完整板号/模块以「最近一帧」为准：同一块板换了固件后，
-                # 7 字节板号的首字节会变（04… → 09…），只补空不覆盖会一直显示旧值。
-                conn.execute(
-                    "UPDATE board SET board_full=COALESCE(NULLIF(?, ''), board_full), "
-                    "module=COALESCE(NULLIF(?, ''), module), "
-                    "board_type=COALESCE(?, board_type) WHERE id=?",
-                    (full, mod, board_type_from_full(full), bid))
-        before = conn.total_changes
-        next_seq: dict[str, int] = {}
-        if keep_duplicates:
-            for r in conn.execute(
-                    "SELECT ts, MAX(seq) AS m FROM sample WHERE board_id=? GROUP BY ts",
-                    (bid,)).fetchall():
-                next_seq[r["ts"]] = int(r["m"] if r["m"] is not None else -1) + 1
-        rows = []
-        for p in payload:
-            ts = p[0]
-            seq = next_seq.get(ts, 0)
-            next_seq[ts] = seq + 1
-            rows.append((bid, *p, src, seq))
-        conn.executemany(
-            "INSERT OR IGNORE INTO sample"
-            "(board_id, ts, f1,f2,f3,f4,t1,t2,t3,t4, note, src, seq) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
-        new += conn.total_changes - before
-        total += len(payload)
-        conn.execute(
-            """UPDATE board SET n_rows=(SELECT COUNT(*) FROM sample WHERE board_id=?),
-                                first_ts=(SELECT MIN(ts) FROM sample WHERE board_id=?),
-                                last_ts=(SELECT MAX(ts) FROM sample WHERE board_id=?),
-                                updated_at=? WHERE id=?""",
-            (bid, bid, bid, now, bid))
-    conn.commit()
-    return {"boards": len(per_board), "total": total, "new": new, "dup": total - new}
+    return n
 
 
 def import_monitor_csv(conn: sqlite3.Connection, path: Path | str) -> dict:
-    """把实时监测页存下来的 CSV（设备/时间/频率CH1..4/温度CH1..4）并入库。"""
     import csv as _csv
     path = Path(path)
-    per_board: dict[str, list[tuple]] = {}
+    per_board: dict[str, list[dict]] = {}
     fulls: dict[str, str] = {}
+    kinds: dict[str, int] = {}
     with open(path, encoding="utf-8-sig") as fh:
         for r in _csv.DictReader(fh):
             dev = (r.get("设备") or "").strip()
@@ -451,21 +888,41 @@ def import_monitor_csv(conn: sqlite3.Connection, path: Path | str) -> dict:
             ts_txt = (r.get("时间") or "").strip()
             if not key or not ts_txt:
                 continue
-            if len(full) == 14:
-                fulls[key] = full
             ts = _parse_ts(ts_txt)
             if ts is None:
                 continue
-            vals = []
-            for k in range(1, 5):
-                v = r.get(f"频率CH{k}")
-                vals.append(_num(v) if v not in ("", None) else None)
-            for k in range(1, 5):
-                v = r.get(f"温度CH{k}")
-                vals.append(_num(v) if v not in ("", None) else None)
-            per_board.setdefault(key, []).append(
-                (_stamp(ts), *vals, (r.get("备注") or "").strip()))
-    return upsert_rows(conn, per_board, src=path.name, module=None, fulls=fulls)
+            kind = board_type_from_full(full)
+            if kind is None:
+                row = conn.execute("SELECT board_type FROM board WHERE board_no=?", (key,)).fetchone()
+                kind = int(row["board_type"]) if row and row["board_type"] is not None else 4
+            if kind is not None:
+                kinds[key] = kind
+            if len(full) == 14:
+                fulls[key] = full
+            fields = {}
+            # 旧 CSV 固定 freq/temp 列
+            for i in range(1, 5):
+                for src_col, dst in ((f"频率CH{i}", f"freq_ch{i}"), (f"温度CH{i}", f"temp_ch{i}")):
+                    v = r.get(src_col)
+                    if v not in ("", None):
+                        num = _num(v)
+                        if num is not None:
+                            fields[dst] = num
+            # 新 CSV 的「数据」列（JSON 值）
+            raw_data = (r.get("数据") or "").strip()
+            if raw_data:
+                try:
+                    obj = json.loads(raw_data)
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if v is not None:
+                                fields[k] = v
+                except Exception:
+                    pass
+            note = (r.get("备注") or "").strip()
+            per_board.setdefault(key, []).append({"ts": _stamp(ts), "fields": fields, "note": note})
+    return upsert_records(conn, per_board, src=path.name, fulls=fulls, kinds=kinds,
+                          modules={k: "" for k in per_board})
 
 
 def _parse_ts(text: str) -> dt.datetime | None:
@@ -493,81 +950,117 @@ def _num(v):
 
 # ------------------------------------------------------------------ 查询
 def boards(conn: sqlite3.Connection, type_code: int | None = None) -> pd.DataFrame:
-    q = """SELECT board_no AS 主板号, board_type AS 类型, module AS 通讯模块,
-                  COALESCE(board_full, '') AS 完整板号,
-                  n_rows AS 记录数, first_ts AS 首条, last_ts AS 末条,
-                  updated_at AS 更新时间
-           FROM board"""
+    kind_expr = _board_kind_expr("board")
+    q = f"""SELECT board_no AS 主板号, {kind_expr} AS 类型, module AS 通讯模块,
+                   COALESCE(board_full, '') AS 完整板号,
+                   n_rows AS 记录数, first_ts AS 首条, last_ts AS 末条,
+                   updated_at AS 更新时间
+            FROM board"""
     args: list = []
     if type_code is not None:
-        q += " WHERE board_type = ?"
+        q += f" WHERE {kind_expr} = ?"
         args.append(int(type_code))
     q += " ORDER BY board_no"
     return pd.read_sql_query(q, conn, params=args)
 
 
 def type_list(conn: sqlite3.Connection) -> list[int]:
-    """库里出现过的采集板类型（大方向），升序。"""
-    rows = conn.execute(
-        "SELECT DISTINCT board_type FROM board "
-        "WHERE board_type IS NOT NULL AND board_type != 0 ORDER BY board_type").fetchall()
-    return [int(r["board_type"]) for r in rows]
+    rows = conn.execute(f"SELECT DISTINCT {_board_kind_expr('board')} AS k FROM board ORDER BY k").fetchall()
+    return [int(r["k"]) for r in rows if r["k"] is not None and int(r["k"]) != 0]
 
 
 def board_full_id(conn: sqlite3.Connection, board_no: str) -> str:
-    row = conn.execute("SELECT board_full FROM board WHERE board_no=?",
-                       (board_no,)).fetchone()
-    return (row["board_full"] or "") if row else ""
+    row = conn.execute("SELECT board_full FROM board WHERE board_no=?", (board_no,)).fetchone()
+    if not row:
+        return ""
+    full = (row["board_full"] or "").strip().upper()
+    if not full and board_type_from_full(board_no) is not None:
+        return str(board_no).strip().upper()
+    return full
+
+
+def board_code(conn: sqlite3.Connection, board_no: str) -> int:
+    """按完整主板号解析板类型；旧库无完整板号时回退到 board.board_type。"""
+    row = conn.execute(
+        "SELECT id, board_no, board_type, board_full FROM board WHERE board_no=?",
+        (board_no,)).fetchone()
+    if not row:
+        return 0
+    kind = board_type_from_full(row["board_full"])
+    if kind is None:
+        kind = board_type_from_full(row["board_no"])
+    if kind is None:
+        kind = int(row["board_type"] or 0)
+    return int(kind)
 
 
 def rename_board(conn: sqlite3.Connection, old: str, new: str) -> dict:
-    """只改板名（不并数据）；等价于把一块板合并到它自己的新名字。"""
     return merge_boards(conn, [old], new)
 
 
-# 可筛选的通道 → sample 表列名
-VALUE_COLS = {
-    "频率CH1": "s.f1", "频率CH2": "s.f2", "频率CH3": "s.f3", "频率CH4": "s.f4",
-    "温度CH1": "s.t1", "温度CH2": "s.t2", "温度CH3": "s.t3", "温度CH4": "s.t4",
-}
+def _codes_for_query(conn: sqlite3.Connection, board: str | None, type_code: int | None) -> list[int]:
+    if type_code is not None:
+        return [int(type_code)]
+    if board:
+        r = conn.execute("SELECT board_type, board_full, board_no FROM board WHERE board_no=?", (board,)).fetchone()
+        if not r:
+            return []
+        k = board_type_from_full(r["board_full"])
+        if k is None:
+            k = board_type_from_full(r["board_no"])
+        return [k if k is not None else int(r["board_type"] or 0)]
+    rows = conn.execute(f"SELECT DISTINCT {_board_kind_expr('board')} AS k FROM board").fetchall()
+    codes = []
+    for r in rows:
+        k = int(r["k"] or 0)
+        if _schema_table_exists(conn, type_schema(k).table):
+            codes.append(k)
+    return codes or [4]
 
 
 def _where(board: str | None, t0: str | None, t1: str | None,
            ch: str | None = None, vmin: float | None = None,
            vmax: float | None = None,
            conds: list[dict] | None = None,
-           type_code: int | None = None) -> tuple[str, list]:
-    """拼 WHERE 片段：板 + 时间段 + 若干条数值条件（条件之间是 AND）。
-
-    conds 里每一项形如 {"ch": "频率CH1", "vmin": 1000, "vmax": 2000}，
-    通道为 None/未知则跳过；只给下限=≥，只给上限=≤，都给=区间。
-    为兼容旧调用，ch/vmin/vmax 仍可单独传一条。
-    type_code：采集板类型（大方向）筛选，None 表示不筛。
-    """
+           type_code: int | None = None,
+           schema: TypeSchema | None = None,
+           alias: str = "b") -> tuple[str, list]:
+    """给单个类型表拼 WHERE：板/时间/类型/动态数值条件。"""
     sql, args = "", []
     if board:
-        sql += " AND b.board_no = ?"
+        sql += f" AND {alias}.board_no = ?"
         args.append(board)
     if type_code is not None:
-        sql += " AND b.board_type = ?"
+        sql += f" AND {_board_kind_expr(alias)} = ?"
         args.append(int(type_code))
     if t0:
-        sql += " AND s.ts >= ?"
+        sql += f" AND s.ts >= ?"
         args.append(t0)
     if t1:
-        sql += " AND s.ts <= ?"
+        sql += f" AND s.ts <= ?"
         args.append(t1)
-
+    if schema is None:
+        schema = type_schema(type_code if type_code is not None else 4)
+    aliases = _fields_by_label(schema.code)
     items = list(conds) if conds else []
     if ch:
         items.append({"ch": ch, "vmin": vmin, "vmax": vmax})
     for it in items:
-        col = VALUE_COLS.get(str(it.get("ch") or ""))
-        if not col:
+        ch_name = str(it.get("ch") or "")
+        if not ch_name:
             continue
+        col_key = aliases.get(ch_name)
+        if not col_key:
+            # 全局也不认识的通道：忽略（兼容旧行为）；认识的但本表没有则跳过本表
+            if ch_name in _GLOBAL_LABELS:
+                sql += " AND 0"
+                continue
+            continue
+        if ch_name not in _GLOBAL_LABELS and ch_name not in aliases:
+            pass
         lo, hi = it.get("vmin"), it.get("vmax")
+        col = f"s.{col_key}"
         if lo is None and hi is None:
-            # 只选通道没给范围 = 只要这条通道有读数（v1.38 高级导出用）
             sql += f" AND {col} IS NOT NULL"
             continue
         if lo is not None:
@@ -579,30 +1072,49 @@ def _where(board: str | None, t0: str | None, t1: str | None,
     return sql, args
 
 
-SELECT_COLS = """SELECT b.board_no AS 主板号, s.ts AS 时间,
-                        s.f1 AS 频率CH1, s.f2 AS 频率CH2, s.f3 AS 频率CH3, s.f4 AS 频率CH4,
-                        s.t1 AS 温度CH1, s.t2 AS 温度CH2, s.t3 AS 温度CH3, s.t4 AS 温度CH4,
-                        s.note AS 备注, s.src AS 来源
-                 FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1"""
-
-
 def query(conn: sqlite3.Connection, board: str | None = None,
           t0: str | None = None, t1: str | None = None, limit: int | None = None,
           offset: int = 0, ch: str | None = None,
           vmin: float | None = None, vmax: float | None = None,
           conds: list[dict] | None = None,
           type_code: int | None = None) -> pd.DataFrame:
-    where, args = _where(board, t0, t1, ch, vmin, vmax, conds, type_code)
-    sql = SELECT_COLS + where
-    # 按时间升序排（分页浏览时"全部"也是时间顺序）；同一时刻再按板号
-    sql += " ORDER BY s.ts, s.seq, b.board_no"
+    frames: list[pd.DataFrame] = []
+    codes = _codes_for_query(conn, board, type_code)
+    for code in codes:
+        s = type_schema(code)
+        if not _schema_table_exists(conn, s.table):
+            continue
+        where, args = _where(board, t0, t1, ch, vmin, vmax, conds, type_code, schema=s)
+        cols = ", ".join([f'b.board_no AS "主板号"', 's.ts AS "时间"']
+                         + [f's.{f.key} AS "{f.label}"' for f in s.fields]
+                         + ['s.note AS "备注"', 's.src AS "来源"', 's.seq AS "__seq"'])
+        sql = (f"SELECT {cols} FROM {s.table} s JOIN board b ON b.id = s.board_id "
+               f"WHERE 1=1 AND {_board_kind_expr('b')} = ?" + where)
+        sql += " ORDER BY b.board_no, s.ts, s.seq"
+        a = [int(code)] + list(args)
+        try:
+            df = pd.read_sql_query(sql, conn, params=a)
+        except Exception:
+            continue
+        if not df.empty:
+            frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+    df = pd.concat(frames, ignore_index=True, sort=False)
+    sort_cols = ["时间", "__seq", "主板号"] if "__seq" in df.columns else ["时间", "主板号"]
+    df["__time_sort"] = df["时间"].astype(str)
+    df = df.sort_values(["__time_sort", "__seq", "主板号"], kind="mergesort").drop(columns=["__time_sort", "__seq"])
+    # 列顺序：主板号、时间、字段…、备注、来源
+    base = ["主板号", "时间"]
+    tail = [c for c in ("备注", "来源") if c in df.columns]
+    mid = [c for c in df.columns if c not in base + tail]
+    df = df[base + mid + tail].reset_index(drop=True)
     if limit:
-        sql += f" LIMIT {int(limit)}"
-        if offset:
-            sql += f" OFFSET {int(offset)}"
-    elif offset:
-        sql += f" LIMIT -1 OFFSET {int(offset)}"
-    return pd.read_sql_query(sql, conn, params=args)
+        start = int(offset or 0)
+        return df.iloc[start:start + int(limit)].reset_index(drop=True)
+    if offset:
+        return df.iloc[int(offset):].reset_index(drop=True)
+    return df
 
 
 def count_samples(conn: sqlite3.Connection, board: str | None = None,
@@ -611,79 +1123,115 @@ def count_samples(conn: sqlite3.Connection, board: str | None = None,
                   vmax: float | None = None,
                   conds: list[dict] | None = None,
                   type_code: int | None = None) -> int:
-    """按同样的筛选条件统计条数，用于分页的总页数。"""
-    where, args = _where(board, t0, t1, ch, vmin, vmax, conds, type_code)
-    sql = "SELECT COUNT(*) FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1" + where
-    return int(conn.execute(sql, args).fetchone()[0])
+    total = 0
+    for code in _codes_for_query(conn, board, type_code):
+        s = type_schema(code)
+        if not _schema_table_exists(conn, s.table):
+            continue
+        where, args = _where(board, t0, t1, ch, vmin, vmax, conds, type_code, schema=s)
+        sql = (f"SELECT COUNT(*) FROM {s.table} s JOIN board b ON b.id = s.board_id "
+               f"WHERE 1=1 AND {_board_kind_expr('b')} = ?" + where)
+        total += int(conn.execute(sql, [int(code)] + list(args)).fetchone()[0])
+    return total
 
 
 def query_page(conn: sqlite3.Connection, board: str | None, page: int, size: int,
                t0: str | None = None, t1: str | None = None,
                ch: str | None = None, vmin: float | None = None,
                vmax: float | None = None,
-               conds: list[dict] | None = None) -> tuple[pd.DataFrame, int]:
-    """分页取数：返回（本页数据, 满足条件的总条数）。page 从 1 开始。"""
-    total = count_samples(conn, board, t0, t1, ch, vmin, vmax, conds)
+               conds: list[dict] | None = None,
+               type_code: int | None = None) -> tuple[pd.DataFrame, int]:
+    total = count_samples(conn, board, t0, t1, ch, vmin, vmax, conds, type_code)
     offset = max(0, (page - 1) * size)
-    return query(conn, board, t0, t1, limit=size, offset=offset,
-                 ch=ch, vmin=vmin, vmax=vmax, conds=conds), total
+    df = query(conn, board, t0, t1, limit=size, offset=offset,
+               ch=ch, vmin=vmin, vmax=vmax, conds=conds, type_code=type_code)
+    return df, total
 
 
 def span(conn: sqlite3.Connection, board: str | None = None,
          type_code: int | None = None) -> tuple[str, str]:
-    """某块板（或全部/某类型）的时间范围，用来预填筛选框。"""
-    where, args = _where(board, None, None, type_code=type_code)
-    sql = "SELECT MIN(s.ts), MAX(s.ts) FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1" + where
-    row = conn.execute(sql, args).fetchone()
-    return (row[0] or "", row[1] or "")
+    lo = hi = None
+    for code in _codes_for_query(conn, board, type_code):
+        s = type_schema(code)
+        if not _schema_table_exists(conn, s.table):
+            continue
+        where, args = _where(board, None, None, type_code=type_code, schema=s)
+        row = conn.execute(f"SELECT MIN(s.ts), MAX(s.ts) FROM {s.table} s JOIN board b ON b.id=s.board_id "
+                           f"WHERE 1=1 AND {_board_kind_expr('b')} = ?" + where,
+                           [int(code)] + list(args)).fetchone()
+        if row and row[0] and (lo is None or row[0] < lo):
+            lo = row[0]
+        if row and row[1] and (hi is None or row[1] > hi):
+            hi = row[1]
+    return (lo or "", hi or "")
+
+
+def _value_columns(df: pd.DataFrame) -> list[str]:
+    return [c for c in df.columns if c not in ("主板号", "时间", "备注", "来源", "类型")]
 
 
 def matrix(conn: sqlite3.Connection, board: str, t0: str | None = None,
            t1: str | None = None, ch: str | None = None,
            vmin: float | None = None, vmax: float | None = None,
            conds: list[dict] | None = None) -> tuple[pd.DataFrame, list[str]]:
-    """宽表：行=8 个通道，列=时间戳（用户要的「时间戳为列」）。"""
     df = query(conn, board, t0, t1, ch=ch, vmin=vmin, vmax=vmax, conds=conds)
     if df.empty:
         return pd.DataFrame(), []
-    df = df.drop_duplicates("时间").set_index("时间")
-    cols = [f"频率CH{i}" for i in range(1, 5)] + [f"温度CH{i}" for i in range(1, 5)]
+    cols = _value_columns(df)
     wide = df[cols].T
-    wide.columns = [_short(t) for t in wide.columns]
-    wide.index = [f"F{i + 1}" if i < 4 else f"T{i - 3}" for i in range(8)]
-    return wide, list(wide.columns)
+    # 时间戳列：保留完整含毫秒时间；同一时间戳多条读数加序号，绝不丢同时间戳数据
+    labels: list[str] = []
+    seen: dict[str, int] = {}
+    for t in df["时间"].astype(str):
+        base = t
+        n = seen.get(base, 0) + 1
+        seen[base] = n
+        labels.append(base if n == 1 else f"{base} #{n}")
+    wide.columns = labels
+    wide.index = cols
+    return wide, labels
 
 
 def _short(ts: str) -> str:
-    """列名用完整的「年-月-日 时:分:秒」，少一段都会被人误读成只剩时间。"""
     return ts[:19] if len(ts) >= 19 else ts
 
 
 def stats(conn: sqlite3.Connection, type_code: int | None = None) -> dict:
+    expr = _board_kind_expr("board")
     if type_code is None:
         n_board = conn.execute("SELECT COUNT(*) FROM board").fetchone()[0]
-        n_row = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
-        span = conn.execute("SELECT MIN(ts), MAX(ts) FROM sample").fetchone()
-    else:
-        n_board = conn.execute("SELECT COUNT(*) FROM board WHERE board_type = ?",
-                               (int(type_code),)).fetchone()[0]
-        n_row = conn.execute(
-            "SELECT COUNT(*) FROM sample s JOIN board b ON b.id = s.board_id "
-            "WHERE b.board_type = ?", (int(type_code),)).fetchone()[0]
-        span = conn.execute(
-            "SELECT MIN(s.ts), MAX(s.ts) FROM sample s JOIN board b ON b.id = s.board_id "
-            "WHERE b.board_type = ?", (int(type_code),)).fetchone()
-    return {"boards": n_board, "rows": n_row, "first": span[0], "last": span[1]}
+        n_row = 0
+        lo = hi = None
+        for s in _schema_tables(conn):
+            row = conn.execute(f"SELECT COUNT(*), MIN(ts), MAX(ts) FROM {s.table}").fetchone()
+            n_row += int(row[0] or 0)
+            if row[1] and (lo is None or row[1] < lo):
+                lo = row[1]
+            if row[2] and (hi is None or row[2] > hi):
+                hi = row[2]
+        return {"boards": n_board, "rows": n_row, "first": lo, "last": hi}
+    n_board = conn.execute(f"SELECT COUNT(*) FROM board WHERE {expr} = ?", (int(type_code),)).fetchone()[0]
+    n_row = count_samples(conn, type_code=type_code)
+    lo, hi = span(conn, type_code=type_code)
+    return {"boards": n_board, "rows": n_row, "first": lo or None, "last": hi or None}
 
 
 # ------------------------------------------------------------------ 导出
+def _fmt_for_label(label: str) -> str:
+    if "频率" in label or "计数" in label or label in ("X", "Y", "Z", "原始值"):
+        return "0"
+    if "℃" in label or "m/s" in label or "激光" in label:
+        return "0.00"
+    return "General"
+
+
 def export_matrix_workbook(conn: sqlite3.Connection, out: Path | str,
                            only: list[str] | None = None,
                            t0: str | None = None, t1: str | None = None,
                            ch: str | None = None, vmin: float | None = None,
                            vmax: float | None = None,
-                           conds: list[dict] | None = None) -> Path:
-    """导出「时间戳为列」的宽表工作簿：一块板一个页签。"""
+                           conds: list[dict] | None = None,
+                           type_code: int | None = None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
@@ -692,22 +1240,19 @@ def export_matrix_workbook(conn: sqlite3.Connection, out: Path | str,
     wb = Workbook()
     ws0 = wb.active
     ws0.title = "概览"
-
     title_font = Font(name=vz.FONT_CN, size=14, bold=True, color="1F3864")
     head_font = Font(name=vz.FONT_CN, size=9, bold=True, color="FFFFFF")
     head_fill = PatternFill("solid", fgColor="1F4E78")
     body_font = Font(name=vz.FONT_CN, size=9)
     thin = Side(style="thin", color="D9D9D9")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
-
     ws0["A1"] = "振弦数据库 · 导出宽表（以主板号为存储对象，时间戳为列）"
     ws0["A1"].font = title_font
     ws0["A2"] = f"数据库：{conn.execute('PRAGMA database_list').fetchone()[2]}"
     ws0["A2"].font = Font(name=vz.FONT_CN, size=9, color="7F7F7F")
-    df = boards(conn)
+    df = boards(conn, type_code=type_code)
     if only:
         df = df[df["主板号"].isin(only)]
-
     headers = ["主板号", "类型", "通讯模块", "记录数", "首条", "末条"]
     for c, h in enumerate(headers, start=1):
         cell = ws0.cell(row=4, column=c, value=h)
@@ -721,7 +1266,6 @@ def export_matrix_workbook(conn: sqlite3.Connection, out: Path | str,
             cell.font, cell.border = body_font, border
     for c, w in enumerate([14, 8, 14, 10, 24, 24], start=1):
         ws0.column_dimensions[get_column_letter(c)].width = w
-
     for row in df.itertuples(index=False):
         wide, cols = matrix(conn, row.主板号, t0, t1, ch=ch, vmin=vmin, vmax=vmax, conds=conds)
         if wide.empty:
@@ -736,25 +1280,23 @@ def export_matrix_workbook(conn: sqlite3.Connection, out: Path | str,
         ws["A2"].alignment = Alignment(horizontal="center")
         ws.freeze_panes = "B3"
         for j, t in enumerate(cols, start=2):
-            # 表头写「YYYY-MM-DD HH:MM:SS」纯文本：WPS/Excel 若按日期解析会
-            # 显示成 2026/10/13 20:29 这种丢秒的样子，所以锁成文本格式
             cell = ws.cell(row=2, column=j, value=t)
             cell.number_format = "@"
-            cell.font = head_font
-            cell.fill = head_fill
+            cell.font, cell.fill, cell.border = head_font, head_fill, border
             cell.alignment = Alignment(horizontal="center")
-        for i, (ch, series) in enumerate(wide.iterrows(), start=3):
-            cell = ws.cell(row=i, column=1, value=f"{ch} · {PREFIX[ch[0]]}")
+        for i, (label, series) in enumerate(wide.iterrows(), start=3):
+            cell = ws.cell(row=i, column=1, value=str(label))
             cell.font = Font(name=vz.FONT_CN, size=9, bold=True)
             cell.border = border
+            fmt = _fmt_for_label(str(label))
             for j, v in enumerate(series.tolist(), start=2):
                 if v is None or (isinstance(v, float) and v != v):
                     continue
-                cell = ws.cell(row=i, column=j, value=float(v))
+                cell = ws.cell(row=i, column=j, value=v if isinstance(v, str) else float(v))
                 cell.font = body_font
-                cell.number_format = "0" if ch[0] == "F" else "0.00"
+                cell.number_format = "@" if isinstance(v, str) else fmt
                 cell.border = border
-        ws.column_dimensions["A"].width = 12
+        ws.column_dimensions["A"].width = 16
     wb.save(out)
     return out
 
@@ -764,10 +1306,10 @@ def export_long_csv(conn: sqlite3.Connection, out: Path | str,
                     t1: str | None = None, ch: str | None = None,
                     vmin: float | None = None, vmax: float | None = None,
                     keep_src: bool = False,
-                    conds: list[dict] | None = None) -> Path:
-    """长表 CSV：一行一条读数。默认不带「来源」列（用户要求）。"""
+                    conds: list[dict] | None = None,
+                    type_code: int | None = None) -> Path:
     out = Path(out)
-    df = query(conn, board, t0, t1, ch=ch, vmin=vmin, vmax=vmax, conds=conds)
+    df = query(conn, board, t0, t1, ch=ch, vmin=vmin, vmax=vmax, conds=conds, type_code=type_code)
     if not keep_src and "来源" in df.columns:
         df = df.drop(columns=["来源"])
     df.to_csv(out, index=False, encoding="utf-8-sig")
@@ -779,65 +1321,59 @@ def export_rows_workbook(conn: sqlite3.Connection, out: Path | str,
                          t1: str | None = None, ch: str | None = None,
                          vmin: float | None = None, vmax: float | None = None,
                          cond_text: str = "",
-                         conds: list[dict] | None = None) -> Path:
-    """把筛选后的结果导成工作簿：概览（筛选条件 + 条数 + 极值）+ 明细（长表）。"""
+                         conds: list[dict] | None = None,
+                         type_code: int | None = None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
-
     out = Path(out)
-    df = query(conn, board, t0, t1, ch=ch, vmin=vmin, vmax=vmax, conds=conds)
+    df = query(conn, board, t0, t1, ch=ch, vmin=vmin, vmax=vmax, conds=conds, type_code=type_code)
     wb = Workbook()
     ws = wb.active
     ws.title = "筛选结果"
-
     title_font = Font(name=vz.FONT_CN, size=14, bold=True, color="1F3864")
     head_font = Font(name=vz.FONT_CN, size=9, bold=True, color="FFFFFF")
     head_fill = PatternFill("solid", fgColor="1F4E78")
     body_font = Font(name=vz.FONT_CN, size=9)
     thin = Side(style="thin", color="D9D9D9")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
-
     ws["A1"] = "振弦数据库 · 筛选结果"
     ws["A1"].font = title_font
     ws["A2"] = cond_text or "（未设筛选条件，导出全部）"
     ws["A2"].font = Font(name=vz.FONT_CN, size=9, color="7F7F7F")
-
-    info = [
-        ("记录数", f"{len(df):,} 条"),
-        ("时间范围", f"{df['时间'].iloc[0][:19]} → {df['时间'].iloc[-1][:19]}" if len(df) else "—"),
-        ("涉及主板号", "、".join(sorted(df["主板号"].unique())) if len(df) else "—"),
-    ]
+    info = [("记录数", f"{len(df):,} 条"),
+            ("时间范围", f"{df['时间'].iloc[0][:19]} → {df['时间'].iloc[-1][:19]}" if len(df) else "—"),
+            ("涉及主板号", "、".join(sorted(df["主板号"].unique())) if len(df) else "—")]
     r = 4
     for k, v in info:
         ws.cell(row=r, column=1, value=k).font = Font(name=vz.FONT_CN, size=9, bold=True)
         ws.cell(row=r, column=2, value=v).font = body_font
         r += 1
-
     head_row = r + 1
-    cols = ["主板号", "时间", "频率CH1", "频率CH2", "频率CH3", "频率CH4",
-            "温度CH1", "温度CH2", "温度CH3", "温度CH4", "备注"]
+    cols = list(df.columns) if not df.empty else ["主板号", "时间", "备注"]
     for c, h in enumerate(cols, start=1):
         cell = ws.cell(row=head_row, column=c, value=h)
         cell.font, cell.fill, cell.border = head_font, head_fill, border
         cell.alignment = Alignment(horizontal="center")
-
     for i, row in enumerate(df.itertuples(index=False), start=head_row + 1):
-        vals = [row.主板号, row.时间, row.频率CH1, row.频率CH2, row.频率CH3, row.频率CH4,
-                row.温度CH1, row.温度CH2, row.温度CH3, row.温度CH4, row.备注]
-        for c, v in enumerate(vals, start=1):
-            cell = ws.cell(row=i, column=c, value=None if (isinstance(v, float) and v != v) else v)
-            cell.font = body_font
-            cell.border = border
-            if c == 2:
-                # 时间列锁文本，避免 WPS 按日期解析后把秒/毫秒吃掉
+        for c, h in enumerate(cols, start=1):
+            v = getattr(row, h, None)
+            if isinstance(v, float) and v != v:
+                v = None
+            cell = ws.cell(row=i, column=c, value=v)
+            cell.font, cell.border = body_font, border
+            if h == "时间":
                 cell.number_format = "@"
-            elif c in (3, 4, 5, 6):
-                cell.number_format = "0"
-            elif c in (7, 8, 9, 10):
-                cell.number_format = "0.00"
-
-    for c, w in enumerate([12, 21, 10, 10, 10, 10, 9, 9, 9, 9, 40], start=1):
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                cell.number_format = _fmt_for_label(str(h))
+    widths = []
+    for h in cols:
+        if h == "主板号": widths.append(14)
+        elif h == "时间": widths.append(22)
+        elif h == "备注": widths.append(40)
+        elif h == "来源": widths.append(20)
+        else: widths.append(14)
+    for c, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(c)].width = w
     ws.freeze_panes = f"A{head_row + 1}"
     wb.save(out)
@@ -845,33 +1381,28 @@ def export_rows_workbook(conn: sqlite3.Connection, out: Path | str,
 
 
 # ------------------------------------------------------------------ 数据包（换电脑搬库）
-PACKAGE_SUFFIX = ".vwpkg.zip"      # 建议的文件名后缀
+PACKAGE_SUFFIX = ".vwpkg.zip"
 PACKAGE_MANIFEST = "manifest.json"
 PACKAGE_DB = "振弦库.db"
 
 
 def _table_counts(conn: sqlite3.Connection) -> dict:
-    row = conn.execute("SELECT COUNT(*) AS n FROM sample").fetchone()
+    rows = 0
+    tables: dict[str, int] = {}
+    for s in _schema_tables(conn, include_legacy=True):
+        n = int(conn.execute(f"SELECT COUNT(*) FROM {s.table}").fetchone()[0])
+        if n:
+            tables[s.table] = n
+        rows += n
     boards = conn.execute(
         "SELECT board_no, board_type, module, board_full, n_rows FROM board ORDER BY board_no"
     ).fetchall()
-    return {
-        "boards": [
-            {"board_no": b["board_no"], "board_type": b["board_type"], "module": b["module"],
-             "board_full": b["board_full"], "n_rows": b["n_rows"]}
-            for b in boards
-        ],
-        "rows": int(row["n"] if row else 0),
-    }
+    return {"boards": [{"board_no": b["board_no"], "board_type": b["board_type"], "module": b["module"],
+                        "board_full": b["board_full"], "n_rows": b["n_rows"]} for b in boards],
+            "rows": rows, "tables": tables}
 
 
-def export_package(conn: sqlite3.Connection, out: Path | str, note: str = "",
-                   app_version: str = "") -> dict:
-    """把整库打成一个可搬走的 zip（内含一份干净的 振弦库.db + manifest.json）。
-
-    用 ``VACUUM INTO`` 导出快照：即使此刻正在实时采集写库，导出的也是一致副本，
-    而且不含 WAL 文件，另一台电脑解开即可用。
-    """
+def export_package(conn: sqlite3.Connection, out: Path | str, note: str = "", app_version: str = "") -> dict:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     info = _table_counts(conn)
@@ -879,14 +1410,9 @@ def export_package(conn: sqlite3.Connection, out: Path | str, note: str = "",
         snap = Path(tmp) / PACKAGE_DB
         conn.commit()
         conn.execute("VACUUM INTO ?", (str(snap),))
-        manifest = {
-            "app": "振弦工作台",
-            "app_version": app_version,
-            "format": 1,
-            "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "note": note,
-            **info,
-        }
+        manifest = {"app": "振弦工作台", "app_version": app_version, "format": 2,
+                    "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "note": note, **info}
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.write(snap, PACKAGE_DB)
             zf.writestr(PACKAGE_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -894,7 +1420,6 @@ def export_package(conn: sqlite3.Connection, out: Path | str, note: str = "",
 
 
 def read_package(path: Path | str) -> dict:
-    """只读地看一眼数据包：返回 manifest（板列表、条数、导出时间、版本）。"""
     with zipfile.ZipFile(path) as zf:
         names = zf.namelist()
         if PACKAGE_DB not in names:
@@ -910,11 +1435,6 @@ def read_package(path: Path | str) -> dict:
 
 
 def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = "") -> dict:
-    """把数据包并进当前库：板按 board_no 合并，样本按 (board, ts) 去重。
-
-    不会清空现有数据 —— 新电脑上空库导入＝完整恢复；同一台机器再导一次只补新记录。
-    返回 {boards, src_rows, new, dup, total}。
-    """
     path = Path(path)
     label = src_label or f"数据包 {path.name}"
     with tempfile.TemporaryDirectory(prefix="vwimp_") as tmp:
@@ -922,78 +1442,124 @@ def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = 
             if PACKAGE_DB not in zf.namelist():
                 raise ValueError("不是本软件的数据包：里面没有 振弦库.db")
             zf.extract(PACKAGE_DB, tmp)
-        src = (Path(tmp) / PACKAGE_DB).as_posix()
-
-        conn.execute("ATTACH DATABASE ? AS pack", (src,))
+        src_path = Path(tmp) / PACKAGE_DB
+        # 先把旧包迁移成新结构（临时库）
+        sc = connect(src_path)
         try:
-            src_rows = conn.execute("SELECT COUNT(*) FROM pack.sample").fetchone()[0]
+            src_rows = int(sum(sc.execute(f"SELECT COUNT(*) FROM {s.table}").fetchone()[0]
+                               for s in _schema_tables(sc)))
             now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            id_map: dict[str, int] = {}
-            for b in conn.execute(
-                    "SELECT board_no, board_type, module, board_full FROM pack.board").fetchall():
-                cur = conn.execute("SELECT id FROM board WHERE board_no=?",
-                                   (b["board_no"],)).fetchone()
-                if cur is None:
-                    kind = board_type_from_full(b["board_full"]) or b["board_type"]
-                    nid = conn.execute(
-                        "INSERT INTO board(board_no, board_type, module, board_full, updated_at) "
-                        "VALUES (?,?,?,?,?)",
-                        (b["board_no"], kind, b["module"], b["board_full"], now)
-                    ).lastrowid
-                    id_map[b["board_no"]] = int(nid)
-                else:
-                    id_map[b["board_no"]] = int(cur["id"])
-                    kind = board_type_from_full(b["board_full"]) or b["board_type"]
-                    conn.execute(
-                        "UPDATE board SET board_type=COALESCE(board_type, ?), "
-                        "module=COALESCE(module, ?), board_full=COALESCE(board_full, ?) "
-                        "WHERE id=?",
-                        (kind, b["module"], b["board_full"], cur["id"]))
-
-            before = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
-            pack_cols = {r[1] for r in conn.execute("PRAGMA pack.table_info(sample)")}
-            pack_seq = "s.seq" if "seq" in pack_cols else "0"
-            for board_no, new_id in id_map.items():
-                conn.execute(
-                    "INSERT OR IGNORE INTO sample"
-                    "(board_id, ts, f1, f2, f3, f4, t1, t2, t3, t4, note, src, seq) "
-                    f"SELECT ?, s.ts, s.f1, s.f2, s.f3, s.f4, s.t1, s.t2, s.t3, s.t4, s.note, ?, {pack_seq} "
-                    "FROM pack.sample s JOIN pack.board b ON b.id = s.board_id "
-                    "WHERE b.board_no = ?",
-                    (new_id, label, board_no))
-            after = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
-            normalize_board_types(conn, commit=False)
-            conn.commit()
+            conn.execute("ATTACH DATABASE ? AS pack", (src_path.as_posix(),))
+            try:
+                conn.execute("SAVEPOINT import_package")
+                try:
+                    id_map: dict[int, int] = {}
+                    kind_map: dict[int, int] = {}
+                    for b in conn.execute("SELECT id, board_no, board_type, module, board_full FROM pack.board").fetchall():
+                        bno = str(b["board_no"] or "").strip()
+                        raw_full = str(b["board_full"] or "").strip().upper()
+                        pkg_full_kind = board_type_from_full(raw_full)
+                        if pkg_full_kind is None:
+                            pkg_full_kind = board_type_from_full(bno)
+                        try:
+                            pkg_type = int(b["board_type"]) if b["board_type"] is not None else 0
+                        except (TypeError, ValueError):
+                            pkg_type = 0
+                        cur = conn.execute(
+                            "SELECT id, board_no, board_type, board_full FROM board WHERE board_no=?",
+                            (bno,)).fetchone()
+                        if cur is None:
+                            kind = pkg_full_kind if pkg_full_kind is not None else pkg_type
+                            nid = conn.execute(
+                                "INSERT INTO board(board_no, board_type, module, board_full, updated_at) VALUES (?,?,?,?,?)",
+                                (bno, kind, b["module"], raw_full or None, now)).lastrowid
+                            id_map[int(b["id"])] = int(nid)
+                        else:
+                            cid = int(cur["id"])
+                            old_kind = _kind_of_board(conn, cid)
+                            existing_full_kind = (board_type_from_full(cur["board_full"])
+                                                  or board_type_from_full(cur["board_no"]))
+                            if pkg_full_kind is not None:
+                                kind = pkg_full_kind
+                            elif existing_full_kind is not None:
+                                kind = existing_full_kind
+                            elif pkg_type:
+                                kind = pkg_type
+                            else:
+                                kind = old_kind
+                            if kind != old_kind:
+                                # 目标板旧数据先跟着类型一起搬，不能留在旧表变成不可见行
+                                _move_board_rows(conn, cid, old_kind, kind)
+                            conn.execute(
+                                "UPDATE board SET board_type=?, "
+                                "module=COALESCE(NULLIF(?, ''), module), "
+                                "board_full=COALESCE(NULLIF(?, ''), board_full) WHERE id=?",
+                                (kind, b["module"] or "", raw_full, cid))
+                            id_map[int(b["id"])] = cid
+                        kind_map[int(b["id"])] = kind
+                    new_count = 0
+                    for s in _schema_tables(sc):
+                        rows = sc.execute(f"SELECT * FROM {s.table}").fetchall()
+                        for r in rows:
+                            old_bid = int(r["board_id"])
+                            nid = id_map.get(old_bid)
+                            if nid is None:
+                                continue
+                            target_kind = kind_map.get(old_bid, s.code)
+                            target = type_schema(target_kind)
+                            vals = {f.key: r[f.key] for f in s.fields if f.key in r.keys()}
+                            aliases = _fields_by_label(target_kind)
+                            target_keys = {f.key for f in target.fields}
+                            tvals = {}
+                            for k, v in vals.items():
+                                if v is None:
+                                    continue
+                                if k in target_keys:
+                                    tvals[k] = v
+                                else:
+                                    old_f = next((f for f in s.fields if f.key == k), None)
+                                    if old_f and aliases.get(old_f.label):
+                                        tvals[aliases[old_f.label]] = v
+                            clean = {f.key: _coerce_field(f, tvals.get(f.key)) for f in target.fields}
+                            tcols = ["board_id", "ts", "seq"] + [f.key for f in target.fields] + ["note", "src"]
+                            inserted, identical = _insert_preserving(
+                                conn, target.table, tcols,
+                                [nid, r["ts"], int(r["seq"] or 0)]
+                                + [clean[f.key] for f in target.fields]
+                                + [r["note"], label])
+                            if inserted:
+                                new_count += 1
+                    normalize_board_types(conn, commit=False)
+                    _recompute_board_stats(conn)
+                    after = sum(int(conn.execute(f"SELECT COUNT(*) FROM {s.table}").fetchone()[0])
+                                for s in _schema_tables(conn))
+                    conn.execute("RELEASE import_package")
+                    conn.commit()
+                except Exception:
+                    conn.execute("ROLLBACK TO import_package")
+                    conn.execute("RELEASE import_package")
+                    raise
+            finally:
+                conn.execute("DETACH DATABASE pack")
         finally:
-            conn.execute("DETACH DATABASE pack")
-
-    conn.execute(
-        "UPDATE board SET "
-        " n_rows = (SELECT COUNT(*) FROM sample s WHERE s.board_id = board.id),"
-        " first_ts = (SELECT MIN(ts) FROM sample s WHERE s.board_id = board.id),"
-        " last_ts  = (SELECT MAX(ts) FROM sample s WHERE s.board_id = board.id),"
-        " updated_at = ?", (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),))
-    conn.commit()
-    new = after - before
-    return {"boards": len(id_map), "src_rows": int(src_rows), "new": new,
-            "dup": max(0, int(src_rows) - new), "total": after}
+            sc.close()
+    return {"boards": len(id_map), "src_rows": src_rows, "new": new_count,
+            "dup": max(0, src_rows - new_count), "total": after}
 
 
-# ------------------------------------------------------------------ 反导出原始报文（v1.38）
+# ------------------------------------------------------------------ 反导出原始报文（仅 04/09 应变）
 _RAW_TAIL = bytes.fromhex("00 0B 00 00 03")
 _REC_FREQ_MARKER = bytes.fromhex("6A 30 31 0A 01 02")
 _REC_TEMP_MARKER = bytes.fromhex("6A 30 31 0A 01 01")
 
 
 def _bcd(v: int) -> int:
-    """0~99 → BCD 字节；越界回 0xFF（无效）。"""
     if 0 <= v <= 99:
         return ((v // 10) << 4) | (v % 10)
     return 0xFF
 
 
 def _ts_bcd8(ts: str) -> bytes:
-    """'YYYY-MM-DD HH:MM:SS[.mmm]' → 8 字节 BCD（10ms,S,M,H,W,D,MON,Y）。"""
     t = dt.datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
     ms = 0
     if len(ts) > 20 and ts[19] == ".":
@@ -1002,12 +1568,10 @@ def _ts_bcd8(ts: str) -> bytes:
         except ValueError:
             ms = 0
     return bytes([_bcd(ms // 10), _bcd(t.second), _bcd(t.minute), _bcd(t.hour),
-                  _bcd(t.weekday() + 1), _bcd(t.day), _bcd(t.month),
-                  _bcd(t.year - 2000)])
+                  _bcd(t.weekday() + 1), _bcd(t.day), _bcd(t.month), _bcd(t.year - 2000)])
 
 
 def _i16(v) -> bytes:
-    """数值 → 大端 int16；缺测/非数回 0xFFFF。"""
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -1015,15 +1579,11 @@ def _i16(v) -> bytes:
     if f != f or f in (float("inf"), float("-inf")):
         return b"\xff\xff"
     i = int(round(f))
-    if i < -32768:
-        i = -32768
-    if i > 32767:
-        i = 32767
+    i = max(-32768, min(32767, i))
     return i.to_bytes(2, "big", signed=True)
 
 
 def _x16(v):
-    """温度 ℃ → 1/16℃ 计数；缺测返回 None。"""
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -1032,11 +1592,6 @@ def _x16(v):
 
 
 def _record_40(ts: str, f1, f2, f3, f4, t1, t2, t3, t4) -> bytes:
-    """一条读数 → 40 字节存储记录（8B 时间 + 16B 频率块 + 16B 温度块）。
-
-    频率/温度块各 16 字节：6B 标记 + 8B 数据（4 通道 int16）+ 2B 保留 0x00，
-    与 0x36 存储回读的 40 字节记录布局一致（解析端 ep.parse_storage36）。
-    """
     freq = _REC_FREQ_MARKER + _i16(f1) + _i16(f2) + _i16(f3) + _i16(f4) + b"\x00\x00"
     temp = _REC_TEMP_MARKER + _i16(_x16(t1)) + _i16(_x16(t2)) + _i16(_x16(t3)) + _i16(_x16(t4)) + b"\x00\x00"
     return _ts_bcd8(ts) + freq + temp
@@ -1050,10 +1605,6 @@ def _hex_line(raw: str) -> str:
 
 
 def _frame_155(mod: bytes, bid: bytes, addr: bytes, mirror: bytes) -> bytes:
-    """155 字节 0x36 存储回读帧：START 00 N 02 mod bid 0x36 addr mirror TAIL。
-
-    长度字段 N = 总长 - 7（帧头 START+00+N 不算），帧尾 5 字节固定。
-    """
     head = b"\x00\x00\x02" + mod + bid + b"\x36" + addr
     total = 5 + len(head) + len(mirror) + 5
     return b"START" + b"\x00" + bytes([total - 7, 0x02]) + mod + bid \
@@ -1067,27 +1618,17 @@ def export_raw_frames(conn: sqlite3.Connection, out: Path | str,
                       include_replies: bool = True,
                       include_samples: bool = True,
                       max_frames: int = 50000) -> dict:
-    """把库里的原始报文反导出成十六进制文本（与原始 .txt 同格式，可再次导入/解析）。
-
-    两个来源：
-    ① reply 表 raw_hex —— 串口真实收到的原始帧（应答、采集、0x36 存储回读等）；
-    ② sample 表 —— 按解析值重编码成 155 字节 0x36 存储帧（3 条记录一帧）。
-    board/t0/t1/conds/type_code 与查询页一致；max_frames 防爆内存。
-    """
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     n_reply = 0
     if include_replies:
-        sql = ("SELECT recv_ts, raw_hex, board_no FROM reply "
+        sql = ("SELECT recv_ts, raw_hex, board_no, type_code, board_full FROM reply "
                "WHERE raw_hex IS NOT NULL AND raw_hex != ''")
         args: list = []
         if board:
             sql += " AND board_no = ?"
             args.append(board)
-        if type_code is not None:
-            sql += " AND type_code = ?"
-            args.append(int(type_code))
         if t0:
             sql += " AND recv_ts >= ?"
             args.append(t0)
@@ -1096,72 +1637,81 @@ def export_raw_frames(conn: sqlite3.Connection, out: Path | str,
             args.append(t1)
         sql += " ORDER BY recv_ts"
         for r in conn.execute(sql, args).fetchall():
+            if type_code is not None:
+                k = board_type_from_full(r["board_full"])
+                if k is None:
+                    k = r["type_code"]
+                if k != int(type_code):
+                    continue
             line = _hex_line(r["raw_hex"])
             if line:
                 lines.append(line)
                 n_reply += 1
                 if max_frames and len(lines) >= max_frames:
                     break
-
     n_frame = 0
     if include_samples and (not max_frames or len(lines) < max_frames):
-        where, args = _where(board, t0, t1, conds=conds, type_code=type_code)
-        sql = ("SELECT b.board_no, b.board_type, b.module, "
-               "COALESCE(b.board_full,'') AS board_full, "
-               "s.ts, s.f1, s.f2, s.f3, s.f4, s.t1, s.t2, s.t3, s.t4 "
-               "FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1" + where
-                + " ORDER BY b.board_no, s.ts, s.seq")
-        buf: list[bytes] = []
-        cur_board: str | None = None
-        cur_mod = b""
-        cur_full = b""
-        cur_addr = b"\x00\x00\x10"
+        codes = [int(type_code)] if type_code is not None else [0x04, 0x09]
+        codes = [c for c in codes if c in (0x04, 0x09)]
+        for code in codes:
+            s = type_schema(code)
+            if not _schema_table_exists(conn, s.table):
+                continue
+            where, args = _where(board, t0, t1, conds=conds, type_code=type_code, schema=s)
+            sql = (f"SELECT b.board_no, b.board_type, b.module, COALESCE(b.board_full,'') AS board_full, "
+                   f"s.ts, s.seq, s.freq_ch1, s.freq_ch2, s.freq_ch3, s.freq_ch4, "
+                   f"s.temp_ch1, s.temp_ch2, s.temp_ch3, s.temp_ch4 "
+                   f"FROM {s.table} s JOIN board b ON b.id = s.board_id "
+                   f"WHERE 1=1 AND {_board_kind_expr('b')} = ?" + where
+                   + " ORDER BY b.board_no, s.ts, s.seq")
+            buf: list[bytes] = []
+            cur_board = None
+            cur_mod = b""
+            cur_full = b""
+            cur_addr = b"\x00\x00\x10"
 
-        def flush() -> None:
-            nonlocal n_frame
-            mirror = b"".join(buf).ljust(128, b"\x45")[:128]
-            lines.append(_hex_line(_frame_155(cur_mod, cur_full, cur_addr, mirror).hex()))
-            n_frame += 1
+            def flush():
+                nonlocal n_frame
+                mirror = b"".join(buf).ljust(128, b"\x45")[:128]
+                lines.append(_hex_line(_frame_155(cur_mod, cur_full, cur_addr, mirror).hex()))
+                n_frame += 1
 
-        for r in conn.execute(sql, args).fetchall():
-            if max_frames and len(lines) >= max_frames:
-                break
-            bno = r["board_no"]
-            if bno != cur_board:
-                if buf:
+            for r in conn.execute(sql, [int(code)] + list(args)).fetchall():
+                if max_frames and len(lines) >= max_frames:
+                    break
+                bno = r["board_no"]
+                if bno != cur_board:
+                    if buf:
+                        flush()
+                        buf = []
+                    cur_board = bno
+                    if len(bno) >= 4 and len(bno) % 2 == 0:
+                        try:
+                            short = bytes.fromhex(bno[-4:])
+                        except ValueError:
+                            short = b"\x00\x00"
+                    else:
+                        short = b"\x00\x00"
+                    cur_full = bytes([code]) + b"\x00\x00\x00\x00" + short
+                    if r["board_full"]:
+                        try:
+                            cur_full = bytes.fromhex(str(r["board_full"]).replace(" ", ""))
+                        except ValueError:
+                            pass
+                    cur_mod = b"\x04\xd9\x17"
+                    if r["module"]:
+                        try:
+                            cur_mod = bytes.fromhex(str(r["module"]).replace(" ", ""))
+                        except ValueError:
+                            pass
+                    cur_full = cur_full[:7].ljust(7, b"\x00")
+                    cur_mod = cur_mod[:3].ljust(3, b"\x00")
+                buf.append(_record_40(str(r["ts"]), r["freq_ch1"], r["freq_ch2"], r["freq_ch3"], r["freq_ch4"],
+                                      r["temp_ch1"], r["temp_ch2"], r["temp_ch3"], r["temp_ch4"]))
+                if len(buf) >= 3:
                     flush()
                     buf = []
-                cur_board = bno
-                code = int(r["board_type"]) if r["board_type"] not in (None, 0) else 0x04
-                if len(bno) >= 4 and len(bno) % 2 == 0:
-                    try:
-                        short = bytes.fromhex(bno[-4:])
-                    except ValueError:
-                        short = b"\x00\x00"
-                else:
-                    short = b"\x00\x00"
-                cur_full = bytes([code]) + b"\x00\x00\x00\x00" + short
-                if r["board_full"]:
-                    try:
-                        cur_full = bytes.fromhex(str(r["board_full"]).replace(" ", ""))
-                    except ValueError:
-                        pass
-                cur_mod = b"\x04\xd9\x17"
-                if r["module"]:
-                    try:
-                        cur_mod = bytes.fromhex(str(r["module"]).replace(" ", ""))
-                    except ValueError:
-                        pass
-                cur_full = cur_full[:7].ljust(7, b"\x00")
-                cur_mod = cur_mod[:3].ljust(3, b"\x00")
-            buf.append(_record_40(str(r["ts"]), r["f1"], r["f2"], r["f3"], r["f4"],
-                                  r["t1"], r["t2"], r["t3"], r["t4"]))
-            if len(buf) >= 3:
+            if buf:
                 flush()
-                buf = []
-        if buf:
-            flush()
-
     out.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    return {"out": str(out), "reply_frames": n_reply, "sample_frames": n_frame,
-            "total": len(lines)}
+    return {"out": str(out), "reply_frames": n_reply, "sample_frames": n_frame, "total": len(lines)}

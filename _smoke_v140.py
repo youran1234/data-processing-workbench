@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v1.40 GUI 冒烟：左侧项目列表、新建/切换项目、采集数据与数据库随项目切换。"""
+"""v1.40/v1.44 GUI 冒烟：左侧项目树、新建/切换项目、项目类型展开与点击、数据库随项目切换。"""
 import os
 import pathlib
 import shutil
@@ -34,17 +34,21 @@ work.simpledialog.askstring = lambda *a, **k: "验收项目"
 app = work.App()
 app.update_idletasks()
 try:
-    names = list(app.lb_projects.get(0, "end"))
-    print("projects:", names)
-    assert names == ["默认项目"], names
+    roots = app.project_tree.get_children("")
+    print("roots:", [(i, app.project_tree.item(i, "text")) for i in roots])
+    assert roots == ("proj:default",), roots
+    assert app.project_tree.item("proj:default", "text") == "+ 默认项目", app.project_tree.item("proj:default", "text")
     assert work.PROJECT_DIR == tmp
     assert app.tab_db.db_path == tmp / "数据库" / "振弦库.db"
 
     app.new_project()
     app.update_idletasks()
-    names = list(app.lb_projects.get(0, "end"))
-    print("projects after new:", names)
-    assert names == ["默认项目", "验收项目"], names
+    roots = app.project_tree.get_children("")
+    texts = [app.project_tree.item(i, "text") for i in roots]
+    print("roots after new:", texts)
+    assert len(roots) == 2 and texts[0] == "+ 默认项目" and texts[1].startswith("- 验收项目"), texts
+    new_iid = roots[1]
+    new_pid = new_iid.split(":", 1)[1]
     proj_dir = tmp / "项目" / "验收项目"
     assert work.PROJECT_NAME == "验收项目"
     assert work.PROJECT_DIR == proj_dir, work.PROJECT_DIR
@@ -52,6 +56,7 @@ try:
     assert (proj_dir / "数据").is_dir()
     assert app.tab_db.db_path == proj_dir / "数据库" / "振弦库.db"
     assert app.var_foot_dir.get().find("验收项目") >= 0
+    assert tuple(app.project_tree.selection()) == (new_iid,)
 
     # 采集保存到项目自己的 数据/ 与数据库
     app.tab_mon.var_db.set(True)
@@ -64,38 +69,74 @@ try:
     assert csv_path.is_file()
     assert pathlib.Path(rec_db) == proj_dir / "数据库" / "振弦库.db", rec_db
 
-    # 项目数据隔离：项目库里加一条，默认库里没有
+    # 项目数据隔离：在项目库里加 08 和 06 两种板；默认库没有
     conn = db.connect(proj_dir / "数据库" / "振弦库.db")
     try:
-        db.upsert_rows(conn, {"0001": [("2026-12-18 12:00:00.000", 1, 2, 3, 4,
-                                       5.0, 6.0, 7.0, 8.0, "")]},
-                       src="smoke", fulls={"0001": "08000000000001"})
+        db.upsert_records(conn, {
+            "08000000000001": [{"ts": "2026-12-18 12:00:00.000", "values": {"原始值": "x"}}],
+            "06000000000001": [{"ts": "2026-12-18 12:00:01.000", "values": {"激光(m)": 2.1}}],
+        }, src="smoke", fulls={"08000000000001": "08000000000001", "06000000000001": "06000000000001"})
     finally:
         conn.close()
-    # 通过列表选择切回默认项目
-    app.lb_projects.selection_clear(0, "end")
-    app.lb_projects.selection_set(0)
-    app._project_selected()
+
+    # 展开项目：根节点文字变成 '-'，下面出现该项目的板类型节点
+    app._expanded_projects.add(new_pid)
+    app._reload_projects()
+    app.update_idletasks()
+    assert app.project_tree.item(new_iid, "text").startswith("- "), app.project_tree.item(new_iid, "text")
+    kids = app.project_tree.get_children(new_iid)
+    kid_texts = [app.project_tree.item(i, "text") for i in kids]
+    print("kids:", kids, kid_texts)
+    assert any("06 激光位移（1 块）" in t for t in kid_texts), kid_texts
+    assert any("08 空气（1 块）" in t for t in kid_texts), kid_texts
+
+    # 点击板类型：切到该类型并只显示该类型板
+    app.open_project_type(new_pid, 6)
+    app.update_idletasks()
+    assert app.tab_db.var_type.get().startswith("06 "), app.tab_db.var_type.get()
+    rows = app.tab_db.tree.get_children("")
+    board_names = [app.tab_db.tree.item(i, "values")[0] for i in rows]
+    assert board_names == ["（全部）", "06000000000001"], board_names
+    assert tuple(app.project_tree.selection()) == (f"kind:{new_pid}:6",)
+    assert app.nb.index(app.nb.select()) == 3
+    vals = app.tab_db.tree.item(rows[1], "values")
+    # 选中（全部）后预览表应已加载该类型数据
+    app.tab_db.select_board("06000000000001")
+    app.tab_db.load_page()
+    app.update_idletasks()
+    pv_rows = app.tab_db.pv.get_children("")
+    assert len(pv_rows) == 1, pv_rows
+    pv_vals = app.tab_db.pv.item(pv_rows[0], "values")
+    print("pv:", app.tab_db._pv_value_cols, pv_vals)
+    assert app.tab_db._pv_value_cols == ["激光(m)"], app.tab_db._pv_value_cols
+    assert pv_vals[2] == "2.1", pv_vals
+
+    # 切回默认项目：数据库/目录随之切换，默认 sample_04 为空
+    app.switch_project("default")
     app.update_idletasks()
     assert work.PROJECT_NAME == "默认项目"
     assert work.PROJECT_DIR == tmp
     assert app.tab_db.db_path == tmp / "数据库" / "振弦库.db"
     conn = db.connect(app.tab_db.db_path)
     try:
-        n = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+        n = conn.execute("SELECT COUNT(*) FROM sample_04").fetchone()[0]
     finally:
         conn.close()
     assert n == 0, n
+    assert app.project_tree.item(new_iid, "text").startswith("- "), app.project_tree.item(new_iid, "text")
+    assert app.project_tree.item(new_iid, "open") in (True, 1)
 
-    # 切回项目，列表选中/数据库/数据目录都恢复
-    app.lb_projects.selection_clear(0, "end")
-    app.lb_projects.selection_set(1)
-    app._project_selected()
+    # 切回项目，数据库/类型树恢复；再收起项目
+    app.switch_project(new_pid)
     app.update_idletasks()
     assert work.PROJECT_NAME == "验收项目"
     assert work.PROJECT_DIR == proj_dir
     assert app.tab_db.db_path == proj_dir / "数据库" / "振弦库.db"
-    assert tuple(app.lb_projects.curselection()) == (1,)
+    app._expanded_projects.discard(new_pid)
+    app._reload_projects()
+    app.update_idletasks()
+    assert app.project_tree.item(new_iid, "text").startswith("+ "), app.project_tree.item(new_iid, "text")
+    assert app.project_tree.get_children(new_iid) == ()
     print("SMOKE OK")
 finally:
     app.destroy()

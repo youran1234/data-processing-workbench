@@ -76,11 +76,11 @@ try:
                        src="t", fulls={"0001": "04000000000001"})
         db.insert_reply(conn_a, {"cmd": 0x18, "payload_hex": "4F 4B",
                                  "summary": "OK", "raw_hex": "00"}, src="t")
-        n_def = conn_def.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
-        n_a = conn_a.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+        n_def = conn_def.execute("SELECT COUNT(*) FROM sample_04").fetchone()[0]
+        n_a = conn_a.execute("SELECT COUNT(*) FROM sample_04").fetchone()[0]
         r_a = conn_a.execute("SELECT COUNT(*) FROM reply").fetchone()[0]
-        f_def = conn_def.execute("SELECT f1 FROM sample").fetchone()[0]
-        f_a = conn_a.execute("SELECT f1 FROM sample").fetchone()[0]
+        f_def = conn_def.execute("SELECT freq_ch1 FROM sample_04").fetchone()[0]
+        f_a = conn_a.execute("SELECT freq_ch1 FROM sample_04").fetchone()[0]
         check("sample counts isolated", n_def == 1 and n_a == 1, f"{n_def}/{n_a}")
         check("sample values isolated", f_def == 1000 and f_a == 1100, f"{f_def}/{f_a}")
         check("reply isolated", r_a == 1)
@@ -157,7 +157,7 @@ try:
     # ---- 7) CSV 导入也按完整板号解析类型
     csv_path = tmp / "mon.csv"
     pd.DataFrame([{"设备": "0002", "完整板号": "0B000000000002",
-                   "时间": "2026-12-18 10:00:00", "频率CH1": 100, "温度CH1": 20.0}]).to_csv(
+                   "时间": "2026-12-18 10:00:00", "温度1(℃)": 20.0}]).to_csv(
         csv_path, index=False, encoding="utf-8-sig")
     conn = db.connect(tmp / "CSV测试" / "振弦库.db")
     try:
