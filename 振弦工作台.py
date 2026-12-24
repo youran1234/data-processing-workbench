@@ -32,7 +32,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # 版本号会同时显示在标题栏和底栏，方便一眼看出跑的是不是最新那份 exe
 APP_NAME = "振弦工作台"
-APP_VERSION = "v1.42 · 2026-12-23"
+APP_VERSION = "v1.43 · 2026-12-24"
 
 import pandas as pd  # noqa: E402
 

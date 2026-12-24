@@ -41,11 +41,12 @@ CREATE TABLE IF NOT EXISTS board (
 CREATE TABLE IF NOT EXISTS sample (
     board_id INTEGER NOT NULL REFERENCES board(id),
     ts       TEXT NOT NULL,             -- 'YYYY-MM-DD HH:MM:SS.mmm'，按字符串排序即按时间排序
+    seq      INTEGER NOT NULL DEFAULT 0, -- 同一板同一时间戳内的序号（设备可能一帧/timestamp 多条读数）
     f1 REAL, f2 REAL, f3 REAL, f4 REAL,
     t1 REAL, t2 REAL, t3 REAL, t4 REAL,
     note     TEXT,
     src      TEXT,
-    PRIMARY KEY (board_id, ts)
+    PRIMARY KEY (board_id, ts, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_sample_ts ON sample(ts);
 CREATE TABLE IF NOT EXISTS reply (
@@ -128,6 +129,7 @@ def connect(path: Path | str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     _ensure_column(conn, "board", "board_full", "TEXT")
+    _ensure_sample_seq(conn)
     normalize_board_types(conn)
     return conn
 
@@ -138,6 +140,44 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str)
     if column not in have:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
         conn.commit()
+
+
+def _ensure_sample_seq(conn: sqlite3.Connection) -> None:
+    """v1.43：老库样本主键 (board_id, ts) 升级为 (board_id, ts, seq)。
+
+    设备的应答有时会给出同一时间戳但数值不同的多条读数（例如 0x0A 连续三组
+    共用同一个 10ms 精度时间戳）。老主键会把它们静默去重掉，seq 用来区分同一
+    时间戳内的第几条读数；已有数据全部补 seq=0，不丢旧数据。
+    """
+    info = conn.execute("PRAGMA table_info(sample)").fetchall()
+    cols = [r[1] for r in info]
+    pk = [r[1] for r in sorted((r for r in info if r[5]),
+                               key=lambda r: r[5])]
+    if "seq" in cols and pk == ["board_id", "ts", "seq"]:
+        return
+    conn.commit()
+    conn.execute("DROP INDEX IF EXISTS idx_sample_ts")
+    conn.execute("ALTER TABLE sample RENAME TO _sample_old_v43")
+    conn.execute("""
+        CREATE TABLE sample (
+            board_id INTEGER NOT NULL REFERENCES board(id),
+            ts       TEXT NOT NULL,
+            seq      INTEGER NOT NULL DEFAULT 0,
+            f1 REAL, f2 REAL, f3 REAL, f4 REAL,
+            t1 REAL, t2 REAL, t3 REAL, t4 REAL,
+            note     TEXT,
+            src      TEXT,
+            PRIMARY KEY (board_id, ts, seq)
+        )
+    """)
+    seq_expr = "seq" if "seq" in cols else "0"
+    conn.execute(
+        "INSERT INTO sample(board_id, ts, seq, f1, f2, f3, f4, t1, t2, t3, t4, note, src) "
+        f"SELECT board_id, ts, {seq_expr}, f1, f2, f3, f4, t1, t2, t3, t4, note, src "
+        "FROM _sample_old_v43")
+    conn.execute("DROP TABLE _sample_old_v43")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sample_ts ON sample(ts)")
+    conn.commit()
 
 
 def merge_boards(conn: sqlite3.Connection, sources: list[str], target: str,
@@ -176,15 +216,19 @@ def merge_boards(conn: sqlite3.Connection, sources: list[str], target: str,
         sid = ids[name]
         if sid is None or sid == tid:
             continue
+        src_rows = conn.execute(
+            "SELECT COUNT(*) FROM sample WHERE board_id=?", (sid,)).fetchone()[0]
         before = conn.total_changes
-        # 先删掉 target 里已有的同时间戳记录，否则 UPDATE 会撞主键
+        # 按 (board_id, ts, seq) 并入 target；只有同时间戳且同 seq 的重复项才丢弃
         conn.execute(
-            "DELETE FROM sample WHERE board_id=? AND ts IN "
-            "(SELECT ts FROM sample WHERE board_id=?)", (tid, sid))
-        dropped += conn.total_changes - before
-        before = conn.total_changes
-        conn.execute("UPDATE sample SET board_id=? WHERE board_id=?", (tid, sid))
-        moved += conn.total_changes - before
+            "INSERT OR IGNORE INTO sample"
+            "(board_id, ts, seq, f1, f2, f3, f4, t1, t2, t3, t4, note, src) "
+            "SELECT ?, ts, seq, f1, f2, f3, f4, t1, t2, t3, t4, note, src "
+            "FROM sample WHERE board_id=?", (tid, sid))
+        ins = conn.total_changes - before
+        moved += ins
+        dropped += int(src_rows) - ins
+        conn.execute("DELETE FROM sample WHERE board_id=?", (sid,))
         conn.execute("DELETE FROM board WHERE id=?", (sid,))
 
     conn.execute(
@@ -292,10 +336,15 @@ def _import_one(conn: sqlite3.Connection, df: pd.DataFrame, key: str,
             str(note), ))
 
     before = conn.total_changes
+    seen_seq: dict[str, int] = {}
+    rows = []
+    for p in payload:
+        seq = seen_seq.get(p[0], 0)
+        seen_seq[p[0]] = seq + 1
+        rows.append((board_id, *p, src, seq))
     conn.executemany(
-        f"INSERT OR IGNORE INTO sample(board_id,{','.join(cols)},src) "
-        f"VALUES (?,{','.join('?' * len(cols))},?)",
-        [(board_id, *p, src) for p in payload])
+        f"INSERT OR IGNORE INTO sample(board_id,{','.join(cols)},src,seq) "
+        f"VALUES (?,{','.join('?' * len(cols))},?,?)", rows)
     new = conn.total_changes - before
     conn.execute(
         """UPDATE board SET n_rows=(SELECT COUNT(*) FROM sample WHERE board_id=?),
@@ -323,11 +372,15 @@ def delete_board(conn: sqlite3.Connection, board_no: str) -> int:
 def upsert_rows(conn: sqlite3.Connection, per_board: dict[str, list[tuple]],
                 src: str = "", module: str | None = None,
                 fulls: dict[str, str] | None = None,
-                modules: dict[str, str] | None = None) -> dict:
-    """把 {设备: [(ts, f1..f4, t1..t4, note), ...]} 并入库（按 主板号+时间戳 去重）。
+                modules: dict[str, str] | None = None,
+                keep_duplicates: bool = False) -> dict:
+    """把 {设备: [(ts, f1..f4, t1..t4, note), ...]} 并入库。
 
     fulls / modules 可选：这块板对应的 7 字节完整板号、通讯模块号
     （实时采集时每帧都带着，顺手补进 board 表）。
+    keep_duplicates=True：实时采集追加模式，同一板同一时间戳的多条读数按到达
+    顺序分配递增 seq 全部保留；False（默认）：导入/合并幂等模式，同一批次的
+    同时间戳按第 0/1/2… 条分配 seq，同一文件再导入一次会被主键去重。
     """
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     fulls = fulls or {}
@@ -356,10 +409,22 @@ def upsert_rows(conn: sqlite3.Connection, per_board: dict[str, list[tuple]],
                     "board_type=COALESCE(?, board_type) WHERE id=?",
                     (full, mod, board_type_from_full(full), bid))
         before = conn.total_changes
+        next_seq: dict[str, int] = {}
+        if keep_duplicates:
+            for r in conn.execute(
+                    "SELECT ts, MAX(seq) AS m FROM sample WHERE board_id=? GROUP BY ts",
+                    (bid,)).fetchall():
+                next_seq[r["ts"]] = int(r["m"] if r["m"] is not None else -1) + 1
+        rows = []
+        for p in payload:
+            ts = p[0]
+            seq = next_seq.get(ts, 0)
+            next_seq[ts] = seq + 1
+            rows.append((bid, *p, src, seq))
         conn.executemany(
-            "INSERT OR IGNORE INTO sample(board_id, ts, f1,f2,f3,f4,t1,t2,t3,t4, note, src) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(bid, *p, src) for p in payload])
+            "INSERT OR IGNORE INTO sample"
+            "(board_id, ts, f1,f2,f3,f4,t1,t2,t3,t4, note, src, seq) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         new += conn.total_changes - before
         total += len(payload)
         conn.execute(
@@ -530,7 +595,7 @@ def query(conn: sqlite3.Connection, board: str | None = None,
     where, args = _where(board, t0, t1, ch, vmin, vmax, conds, type_code)
     sql = SELECT_COLS + where
     # 按时间升序排（分页浏览时"全部"也是时间顺序）；同一时刻再按板号
-    sql += " ORDER BY s.ts, b.board_no"
+    sql += " ORDER BY s.ts, s.seq, b.board_no"
     if limit:
         sql += f" LIMIT {int(limit)}"
         if offset:
@@ -886,11 +951,13 @@ def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = 
                         (kind, b["module"], b["board_full"], cur["id"]))
 
             before = conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0]
+            pack_cols = {r[1] for r in conn.execute("PRAGMA pack.table_info(sample)")}
+            pack_seq = "s.seq" if "seq" in pack_cols else "0"
             for board_no, new_id in id_map.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO sample"
-                    "(board_id, ts, f1, f2, f3, f4, t1, t2, t3, t4, note, src) "
-                    "SELECT ?, s.ts, s.f1, s.f2, s.f3, s.f4, s.t1, s.t2, s.t3, s.t4, s.note, ? "
+                    "(board_id, ts, f1, f2, f3, f4, t1, t2, t3, t4, note, src, seq) "
+                    f"SELECT ?, s.ts, s.f1, s.f2, s.f3, s.f4, s.t1, s.t2, s.t3, s.t4, s.note, ?, {pack_seq} "
                     "FROM pack.sample s JOIN pack.board b ON b.id = s.board_id "
                     "WHERE b.board_no = ?",
                     (new_id, label, board_no))
@@ -1043,7 +1110,7 @@ def export_raw_frames(conn: sqlite3.Connection, out: Path | str,
                "COALESCE(b.board_full,'') AS board_full, "
                "s.ts, s.f1, s.f2, s.f3, s.f4, s.t1, s.t2, s.t3, s.t4 "
                "FROM sample s JOIN board b ON b.id = s.board_id WHERE 1=1" + where
-               + " ORDER BY b.board_no, s.ts")
+                + " ORDER BY b.board_no, s.ts, s.seq")
         buf: list[bytes] = []
         cur_board: str | None = None
         cur_mod = b""

@@ -436,7 +436,7 @@ class Recorder:
 
     # ------------------------------------------------------------ 数据库
     def flush_db(self) -> None:
-        """把缓冲区并进数据库（采集样本去重靠 主板号+时间戳 主键；应答逐条追加）。"""
+        """把缓冲区并进数据库（实时样本按 主板号+时间戳+seq 全部保留；应答逐条追加）。"""
         if not self.db_path:
             return
         with self._db_lock:
@@ -473,7 +473,8 @@ class Recorder:
             try:
                 if batch:
                     r = db.upsert_rows(self._db_conn(), per_board, src="串口实时",
-                                       fulls=fulls, modules=modules)
+                                       fulls=fulls, modules=modules,
+                                       keep_duplicates=True)
                     self.db_written += r["new"]
                 if replies:
                     conn = self._db_conn()
