@@ -35,6 +35,7 @@ from pathlib import Path
 import pandas as pd
 
 import 振弦应变解析 as vz
+import e22_proto as ep
 
 # 兼容旧模块级常量（部分外部脚本/自测仍引用）
 FIELDS = ["F1", "F2", "F3", "F4", "T1", "T2", "T3", "T4"]
@@ -113,6 +114,10 @@ CREATE TABLE IF NOT EXISTS reply (
 );
 CREATE INDEX IF NOT EXISTS idx_reply_ts ON reply(recv_ts);
 CREATE INDEX IF NOT EXISTS idx_reply_board ON reply(board_no, recv_ts);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 
@@ -279,6 +284,7 @@ def connect(path: Path | str) -> sqlite3.Connection:
         _create_type_tables(conn)
         _migrate_legacy(conn)
         normalize_board_types(conn, commit=False)
+        backfill_samples_from_replies(conn)
         _recompute_board_stats(conn)
         conn.commit()
         return conn
@@ -936,6 +942,194 @@ def _parse_ts(text: str) -> dt.datetime | None:
 
 def _stamp(ts: dt.datetime) -> str:
     return ts.strftime("%Y-%m-%d %H:%M:%S.") + f"{ts.microsecond // 1000:03d}"
+
+
+_REPLY_BACKFILL_KEY = "reply_backfill_v1"
+
+
+def _get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row else None
+
+
+def _bcd_datetime(b: bytes) -> dt.datetime | None:
+    """按设备 8 字节 BCD 时间戳（毫秒、秒、分、时、星期、日、月、年）解码。"""
+    try:
+        ms, sec, minute, hour, _dow, day, month, year = (
+            (v >> 4) * 10 + (v & 0x0F) for v in b)
+        return dt.datetime(2000 + year, month, day, hour, minute, sec, ms * 10_000)
+    except Exception:
+        return None
+
+
+def _reply_groups_as_records(rep: dict, recv_ts: str | None = None) -> list[dict]:
+    """把 e22_proto.parse_reply 的采集组还原成 upsert_records 记录列表。"""
+    code = int(rep.get("type_code") or 0)
+    groups = (rep.get("fields") or {}).get("groups") or []
+    out: list[dict] = []
+    strain = code in getattr(ep, "STRAIN_TYPES", (0x04, 0x09))
+    for g in groups:
+        try:
+            tb = bytes.fromhex(str(g.get("time_bytes") or "").replace(" ", ""))
+        except ValueError:
+            tb = b""
+        ts = _bcd_datetime(tb) if len(tb) >= 8 else None
+        if ts is None and recv_ts:
+            ts = _parse_ts(str(recv_ts))
+        if ts is None:
+            ts = dt.datetime.now()
+        parsed = g.get("values") or {}
+        if strain:
+            values: dict[str, object] = {}
+            for k in range(4):
+                values[f"频率CH{k + 1}"] = parsed.get(f"频率CH{k + 1}")
+                values[f"温度CH{k + 1}(℃)"] = parsed.get(f"温度CH{k + 1}(℃)")
+        else:
+            values = {k: v for k, v in parsed.items() if k != "类型"}
+        out.append({"ts": _stamp(ts), "fields": values})
+    return out
+
+
+def _clean_backfill_record(code: int, rec: dict) -> tuple[tuple, str]:
+    """将记录字段按类型 schema 清洗，返回（物理字段元组, 附加字段 note JSON）。"""
+    s = type_schema(code)
+    aliases = _fields_by_label(code)
+    values: dict[str, object] = {}
+    extras: dict[str, object] = {}
+    for k, v in (rec.get("fields") or {}).items():
+        if k == "类型":
+            continue
+        key = aliases.get(str(k))
+        if key:
+            if v is not None:
+                values[key] = v
+        elif v is not None:
+            extras[str(k)] = v
+    clean = tuple(_coerce_field(f, values.get(f.key)) for f in s.fields)
+    note = json.dumps(extras, ensure_ascii=False) if extras else ""
+    return clean, note
+
+
+def backfill_samples_from_replies(conn: sqlite3.Connection, force: bool = False) -> dict:
+    """从历史 0x0A 采集应答补齐旧版按 (board_id, ts) 去重时丢掉的同时间戳读数。
+
+    旧版 sample 表主键为 (board_id, ts)，同一时间戳的多组读数只留下首条。
+    v1.43 起实时写入已改为按 seq 保留全部读数；这里做一次性的历史回填：
+    * 只处理 cmd=10 的采集应答，解析 raw_hex 中的每组读数；
+    * 与目标类型表中已有行按 (板号, 时间戳, 物理字段值) 做多重集匹配，只追加缺失读数，
+      因此对正常的 v1.43+ 数据库无副作用；
+    * 完全重复的 raw 帧只计一次（同一次应答被重复记入 reply 时不重复生成样本）；
+    * 回填完成后写入 meta 标记，之后即使用户删除样本也不会在下次打开时"复活"。
+
+    不负责 commit，调用方（connect() 或维护脚本/测试）需自行 commit。
+    """
+    if not force and _get_meta(conn, _REPLY_BACKFILL_KEY) is not None:
+        return {"skipped": True, "added": 0, "replies": 0, "boards": 0, "skipped_replies": 0}
+    conn.execute("SAVEPOINT reply_backfill")
+    added = skipped_replies = replies = 0
+    try:
+        boards: dict[int, tuple[str, str, int]] = {}
+        by_full: dict[str, int] = {}
+        by_no: dict[str, int] = {}
+        for r in conn.execute("SELECT id, board_no, board_full, board_type FROM board").fetchall():
+            bid = int(r["id"])
+            full = (r["board_full"] or "").strip().upper()
+            bno = (r["board_no"] or "").strip().upper()
+            code = board_type_from_full(full)
+            if code is None:
+                code = board_type_from_full(bno)
+            if code is None:
+                try:
+                    code = int(r["board_type"] or 0)
+                except (TypeError, ValueError):
+                    code = 0
+            boards[bid] = (full, bno, code)
+            if full:
+                by_full[full] = bid
+            if bno:
+                by_no[bno] = bid
+        if not boards:
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", (_REPLY_BACKFILL_KEY, "1"))
+            conn.execute("RELEASE reply_backfill")
+            return {"skipped": False, "added": 0, "replies": 0, "boards": 0, "skipped_replies": 0}
+
+        pending: dict[int, list[tuple[int, str, tuple, str]]] = {}
+        seen_raw: set[tuple[int, str]] = set()
+        rows = conn.execute(
+            "SELECT id, recv_ts, board_no, board_full, raw_hex FROM reply "
+            "WHERE cmd=10 AND raw_hex IS NOT NULL AND TRIM(raw_hex) <> '' ORDER BY id").fetchall()
+        for rr in rows:
+            rawhex = "".join(str(rr["raw_hex"] or "").split()).upper()
+            if not rawhex:
+                continue
+            try:
+                rep = ep.parse_reply(bytes.fromhex(rawhex))
+            except Exception:
+                skipped_replies += 1
+                continue
+            full = (rep.get("dev_full") or rr["board_full"] or "").strip().upper()
+            bno = (rep.get("dev") or rr["board_no"] or "").strip().upper()
+            row_full = (rr["board_full"] or "").strip().upper()
+            row_no = (rr["board_no"] or "").strip().upper()
+            bid = (by_full.get(full) or by_full.get(row_full)
+                   or by_no.get(bno) or by_no.get(row_no))
+            if not bid:
+                skipped_replies += 1
+                continue
+            key = (bid, rawhex)
+            if key in seen_raw:
+                continue
+            seen_raw.add(key)
+            code = boards[bid][2]
+            if code not in SCHEMAS:
+                code = int(rep.get("type_code") or 0)
+            recs = _reply_groups_as_records(rep, rr["recv_ts"])
+            if not recs:
+                continue
+            replies += 1
+            for rec in recs:
+                clean, note = _clean_backfill_record(code, rec)
+                pending.setdefault(bid, []).append((code, rec["ts"], clean, note))
+        for bid, recs in pending.items():
+            code = recs[0][0]
+            s = type_schema(code)
+            fields = [f.key for f in s.fields]
+            existing: dict[str, list[list]] = {}
+            next_seq: dict[str, int] = {}
+            for er in conn.execute(
+                    f"SELECT ts, seq, {','.join(fields)} FROM {s.table} WHERE board_id=?", (bid,)).fetchall():
+                ts = er["ts"]
+                clean = tuple(er[k] for k in fields)
+                seq = int(er["seq"] or 0)
+                existing.setdefault(ts, []).append([clean, False, seq])
+                next_seq[ts] = max(next_seq.get(ts, 0), seq + 1)
+            cols = ["board_id", "ts", "seq"] + fields + ["note", "src"]
+            sql = f"INSERT INTO {s.table}({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
+            for _code, ts, clean, note in recs:
+                matched = False
+                for item in existing.get(ts, []):
+                    if not item[1] and all(_values_same(a, b) for a, b in zip(item[0], clean)):
+                        item[1] = True
+                        matched = True
+                        break
+                if matched:
+                    continue
+                seq = next_seq.get(ts, 0)
+                next_seq[ts] = seq + 1
+                conn.execute(sql, [bid, ts, seq] + list(clean) + [note, "历史应答回填"])
+                added += 1
+            _recompute_board_stats(conn, [bid])
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", (_REPLY_BACKFILL_KEY, "1"))
+        conn.execute("RELEASE reply_backfill")
+        return {"skipped": False, "added": added, "replies": replies,
+                "boards": len(pending), "skipped_replies": skipped_replies}
+    except Exception:
+        conn.execute("ROLLBACK TO reply_backfill")
+        conn.execute("RELEASE reply_backfill")
+        raise
 
 
 def _num(v):

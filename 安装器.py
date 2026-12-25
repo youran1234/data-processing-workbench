@@ -27,7 +27,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "振弦工作台"
-APP_VERSION = "1.45"
+APP_VERSION = "1.46"
 APP_EXE = "振弦工作台.exe"
 PAYLOAD = "_payload.zip"
 UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}"
