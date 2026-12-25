@@ -92,7 +92,7 @@ def build_bundle(conn, board: str | None, t0: str | None, t1: str | None,
     lines: list[str] = []
     lines.append("# 振弦式应变传感器数据摘要")
     lines.append("")
-    lines.append(f"- 数据来源：本机「振弦工作台」数据库")
+    lines.append(f"- 数据来源：本机「数据处理工作台」数据库")
     lines.append(f"- 主板号：{'、'.join(boards) if boards else '—'}")
     lines.append(f"- 时间范围：{df['时间'].iloc[0]:%Y-%m-%d %H:%M:%S} ~ {df['时间'].iloc[-1]:%Y-%m-%d %H:%M:%S}"
                  f"（{span_h:.2f} 小时）")

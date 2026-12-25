@@ -569,7 +569,8 @@ def upsert_records(conn: sqlite3.Connection,
                    fulls: dict[str, str] | None = None,
                    modules: dict[str, str] | None = None,
                    kinds: dict[str, int] | None = None,
-                   keep_duplicates: bool = False) -> dict:
+                   keep_duplicates: bool = False,
+                   commit: bool = True) -> dict:
     """按传感器类型分表写入记录。
 
     per_board: {板号: [{"ts": 时间, "fields": {物理列名或中文标签: 值},
@@ -656,7 +657,8 @@ def upsert_records(conn: sqlite3.Connection,
             total += len(rows)
             _recompute_board_stats(conn, [bid])
         conn.execute("RELEASE upsert_records")
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception:
         conn.execute("ROLLBACK TO upsert_records")
         conn.execute("RELEASE upsert_records")
@@ -1604,7 +1606,7 @@ def export_package(conn: sqlite3.Connection, out: Path | str, note: str = "", ap
         snap = Path(tmp) / PACKAGE_DB
         conn.commit()
         conn.execute("VACUUM INTO ?", (str(snap),))
-        manifest = {"app": "振弦工作台", "app_version": app_version, "format": 2,
+        manifest = {"app": "数据处理工作台", "app_version": app_version, "format": 2,
                     "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "note": note, **info}
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -1625,7 +1627,7 @@ def read_package(path: Path | str) -> dict:
             snap.write_bytes(zf.read(PACKAGE_DB))
             c = sqlite3.connect(str(snap))
             c.row_factory = sqlite3.Row
-            return {"app": "振弦工作台", "format": 1, **_table_counts(c)}
+            return {"app": "数据处理工作台", "format": 1, **_table_counts(c)}
 
 
 def import_package(conn: sqlite3.Connection, path: Path | str, src_label: str = "") -> dict:

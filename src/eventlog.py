@@ -131,7 +131,7 @@ def _event_key(rec: dict) -> tuple:
 
 
 class EventLogger:
-    def __init__(self, log_dir: str | os.PathLike, *, app_name: str = "振弦工作台",
+    def __init__(self, log_dir: str | os.PathLike, *, app_name: str = "数据处理工作台",
                  version: str = "", max_memory: int = 8000):
         self.log_dir = Path(log_dir)
         self.app_name = app_name
@@ -559,7 +559,7 @@ class EventLogger:
 _GLOBAL: EventLogger | None = None
 
 
-def init(log_dir: str | os.PathLike, *, app_name: str = "振弦工作台",
+def init(log_dir: str | os.PathLike, *, app_name: str = "数据处理工作台",
          version: str = "", max_memory: int = 8000) -> EventLogger:
     global _GLOBAL
     _GLOBAL = EventLogger(log_dir, app_name=app_name, version=version, max_memory=max_memory)
@@ -570,7 +570,7 @@ def get_logger() -> EventLogger:
     global _GLOBAL
     if _GLOBAL is None:
         base = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"))
-        _GLOBAL = EventLogger(base / "振弦工作台" / "事件日志")
+        _GLOBAL = EventLogger(base / "数据处理工作台" / "事件日志")
     return _GLOBAL
 
 

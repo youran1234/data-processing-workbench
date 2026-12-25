@@ -1,6 +1,6 @@
-"""振弦工作台 —— 自升级（本地安装包 / GitHub Release）。
+"""数据处理工作台 —— 自升级（本地安装包 / GitHub Release）。
 
-升级只替换程序文件（`振弦工作台.exe` 与 `_internal/`），
+升级只替换程序文件（`数据处理工作台.exe` 与 `_internal/`），
 运行数据目录（数据库、数据、事件日志、输出、配置）保持原位置、不覆盖不删除。
 """
 from __future__ import annotations
@@ -17,14 +17,14 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-APP_EXE = "振弦工作台.exe"
+APP_EXE = "数据处理工作台.exe"
 PROGRAM_ENTRIES = {APP_EXE, "_internal"}
 # 升级包里绝不允许覆盖/删除的数据目录与文件
 PROTECTED = {"数据库", "数据", "事件日志", "输出", "升级缓存",
              "ai_config.json", "upgrade_config.json", "安装信息.txt"}
 GITHUB_API = "https://api.github.com/repos/{repo}/releases/latest"
 # 仓库地址写在底层，界面不暴露，避免用户填错或误改
-DEFAULT_REPO = "youran1234/vibrating-wire-workbench"
+DEFAULT_REPO = "youran1234/data-processing-workbench"
 
 CFG_NAME = "upgrade_config.json"
 

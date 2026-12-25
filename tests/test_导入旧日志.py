@@ -7,8 +7,8 @@ import sys
 import tempfile
 import zipfile
 
-HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+HERE = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE / "src"))
 os.chdir(HERE)
 try:
     sys.stdout.reconfigure(encoding="utf-8")

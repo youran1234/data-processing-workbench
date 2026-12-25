@@ -10,7 +10,7 @@ try:
 except Exception:
     pass
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 import debug_kit as dk
 
 tmp = pathlib.Path(tempfile.mkdtemp())

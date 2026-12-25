@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """v1.46 历史应答回填自测：旧版 0C 同时间戳只留首条时，从 reply 补齐缺失读数。"""
 import sqlite3
+import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import e22_proto as ep
 import 振弦数据库 as db

@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """无头自测 v1.36：命令间隔配置 + 多帧拆分 + TestRunner 步间等待。不碰真实串口。
 
-用法：python 自测v136.py（全过退出码 0）
+用法：python test_命令间隔与帧解析.py（全过退出码 0）
 """
 import pathlib
 import sys
 import tempfile
 
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 try:
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:

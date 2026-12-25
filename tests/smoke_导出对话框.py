@@ -12,11 +12,11 @@ try:
 except Exception:
     pass
 
-REPO = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(REPO))
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
 os.chdir(REPO)
 
-import 振弦工作台 as work
+import 数据处理工作台 as work
 import 振弦数据库 as db
 
 tmp = pathlib.Path(tempfile.mkdtemp())

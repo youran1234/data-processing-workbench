@@ -761,7 +761,7 @@ class SerialWorker(threading.Thread):
         try:
             import serial
         except ImportError:
-            self.error = ("缺少 pyserial（安装包不完整）——请用最新的「振弦工作台_安装程序」"
+            self.error = ("缺少 pyserial（安装包不完整）——请用最新的「数据处理工作台_安装程序」"
                           "重新安装一遍；源码目录运行时执行 pip install pyserial")
             self.rec.status = "打开失败：缺少 pyserial"
             self._event("ERROR", "serial", "serial.dependency_missing", self.error,

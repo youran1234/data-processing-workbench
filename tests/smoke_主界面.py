@@ -10,12 +10,12 @@ try:
 except Exception:
     pass
 
-REPO = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(REPO))
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
 os.chdir(REPO)
 
 import eventlog
-import 振弦工作台 as work
+import 数据处理工作台 as work
 
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="vw145gui_")).resolve()
 work.APP_DIR = tmp
@@ -30,14 +30,23 @@ work.messagebox.showerror = lambda *a, **k: None
 app = work.App()
 app.update()
 
-# 1) 主标签：实时监测 / 分析 / 数据库
+# 1) 主标签：实时监测 / 分析 / 数据库 / 阿里云采集
 tabs = [app.nb.tab(i, "text") for i in range(app.nb.index("end"))]
 print("main tabs:", tabs)
-assert tabs == ["① 实时监测", "② 分析", "③ 数据库"], tabs
+assert tabs == ["① 实时监测", "② 分析", "③ 数据库", "④ 阿里云采集"], tabs
 assert not hasattr(app, "tab_utc"), "UTC 配置页应已移除"
 assert not hasattr(app, "tab_log"), "事件日志不应留在主标签"
 assert app.nb.select() == str(app.tab_mon)
 assert app.tab_db.db_path == tmp / "数据库" / "振弦库.db"
+assert hasattr(app, "tab_cloud")
+app.select_tab(3)
+app.update()
+assert app.nb.index(app.nb.select()) == 3
+assert app.tab_cloud.var_instance.get() == ""
+app.tab_cloud.on_shown()
+app.update()
+assert any(p.get("name") == "阿里云采集" for p in app.project_store.projects)
+app.select_tab(0)
 
 # 2) 分析页内部的三个子标签
 sub = [app.analysis_nb.tab(i, "text") for i in range(app.analysis_nb.index("end"))]

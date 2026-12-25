@@ -44,7 +44,7 @@
 /*.xls
 /*.log
 /*.txt
-!/振弦工作台_使用说明.txt
+!/docs/数据处理工作台_使用说明.txt
 !/requirements.txt
 
 # Python

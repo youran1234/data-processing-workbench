@@ -8,8 +8,8 @@ import sys
 import tempfile
 import zipfile
 
-HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+HERE = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE / "src"))
 os.chdir(HERE)
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -185,7 +185,7 @@ try:
     oldzip = tmp / "oldpkg.zip"
     with zipfile.ZipFile(oldzip, "w") as zf:
         zf.write(oldpkg_db, db.PACKAGE_DB)
-        zf.writestr(db.PACKAGE_MANIFEST, json.dumps({"app": "振弦工作台", "format": 1}))
+        zf.writestr(db.PACKAGE_MANIFEST, json.dumps({"app": "数据处理工作台", "format": 1}))
     p7 = tmp / "oldpkg_target.db"
     c7 = db.connect(p7)
     r = db.import_package(c7, oldzip)

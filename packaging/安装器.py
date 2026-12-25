@@ -1,11 +1,11 @@
-"""振弦工作台 安装程序（tkinter 向导）。
+"""数据处理工作台 安装程序（tkinter 向导）。
 
 打包：
-    pyinstaller --onefile --noconsole --add-data "_payload.zip;." --name 振弦工作台_setup_v1.8 安装器.py
+    pyinstaller --onefile --noconsole --add-data "_payload.zip;." --name 数据处理工作台_setup_v1.8 安装器.py
 
 做的事：
     欢迎页选目录 → 解压程序 → 建桌面/开始菜单快捷方式 → 写「应用和功能」卸载项 → 可选立即运行
-卸载：安装目录里的 振弦工作台.exe --uninstall，或在「应用和功能」里点卸载。
+卸载：安装目录里的 数据处理工作台.exe --uninstall，或在「应用和功能」里点卸载。
 """
 
 from __future__ import annotations
@@ -26,9 +26,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-APP_NAME = "振弦工作台"
-APP_VERSION = "1.46"
-APP_EXE = "振弦工作台.exe"
+APP_NAME = "数据处理工作台"
+APP_VERSION = "1.47"
+APP_EXE = "数据处理工作台.exe"
 PAYLOAD = "_payload.zip"
 UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}"
 
@@ -60,7 +60,7 @@ def _make_shortcut(lnk: Path, target: Path, workdir: Path) -> None:
         f"$s.TargetPath = '{target}';"
         f"$s.WorkingDirectory = '{workdir}';"
         f"$s.IconLocation = '{target},0';"
-        f"$s.Description = '{APP_NAME} —— 实时监测 / 文件解析 / 多文件对比';"
+        f"$s.Description = '{APP_NAME} —— 实时监测 / 分析 / 数据库 / 阿里云采集';"
         "$s.Save()"
     )
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
@@ -121,7 +121,7 @@ class Setup(tk.Tk):
     def _build_welcome(self) -> ttk.Frame:
         f = ttk.Frame(self, padding=(28, 22, 28, 18))
         ttk.Label(f, text=f"安装 {APP_NAME}", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(f, text=f"版本 {APP_VERSION} · 实时监测 / 文件解析 / 多文件对比 / 数据库",
+        ttk.Label(f, text=f"版本 {APP_VERSION} · 实时监测 / 分析 / 数据库 / 阿里云采集",
                   style="Sub.TLabel").pack(anchor="w", pady=(2, 14))
 
         box = ttk.LabelFrame(f, text=" 安装位置 ", padding=12)

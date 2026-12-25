@@ -7,8 +7,8 @@ import shutil
 import sys
 import tempfile
 
-HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+HERE = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE / "src"))
 os.chdir(HERE)
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -18,7 +18,7 @@ except Exception:
 import pandas as pd
 import 项目管理 as pm
 import 振弦数据库 as db
-import 振弦工作台 as work
+import 数据处理工作台 as work
 
 FAIL = 0
 

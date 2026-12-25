@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """功能测试 —— 纯逻辑引擎：自动组帧 → 发送 → 解析 → 判定 → 归档。
 
-不依赖 Tk，可无头自测（见 自测功能测试.py / FakeDevice）。
-界面（振弦工作台.py）只负责把它接到真实的串口收发通道上。
+不依赖 Tk，可无头自测（见 test_功能测试引擎.py / FakeDevice）。
+界面（数据处理工作台.py）只负责把它接到真实的串口收发通道上。
 
 核心接口：
     build_plan(mod, bid, sensor_code, broadcast, preset, include_time_sync)
@@ -376,7 +376,7 @@ class FakeDevice:
 def report_to_txt(meta: dict, rows: list[dict], path) -> str:
     passed = sum(1 for r in rows if r["status"] == "pass")
     lines = [
-        "振弦工作台 功能测试报告",
+        "数据处理工作台 功能测试报告",
         f"时间：{meta.get('time', '')}",
         f"设备：{meta.get('device', '')}   类型：{meta.get('type', '')}   "
         f"广播：{'是' if meta.get('broadcast') else '否'}   "

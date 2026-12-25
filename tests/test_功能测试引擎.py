@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """无头自测 功能测试.py 的纯逻辑引擎（quick/full 预设 + FakeDevice）。
 
-用法：python 自测功能测试.py
+用法：python test_功能测试引擎.py
 通过标准：打印每步结果且 SUMMARY 中 failed==0（quick/full 两轮都全过）。
 """
 import sys, time, pathlib
 
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 try:
     sys.stdout.reconfigure(encoding="utf-8")   # GBK 控制台打不出 ✓/✗
 except Exception:

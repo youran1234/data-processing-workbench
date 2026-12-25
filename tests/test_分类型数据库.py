@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """v1.44 无头自测：按类型数据库结构、完整主板号解析类型、项目树数据与导出导入。
 
-运行：python 自测v144.py
+运行：python test_分类型数据库.py
 """
 import datetime as dt
 import json
@@ -10,8 +10,8 @@ import pathlib
 import sys
 import tempfile
 
-HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+HERE = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE / "src"))
 os.chdir(HERE)
 try:
     sys.stdout.reconfigure(encoding="utf-8")
